@@ -1,10 +1,14 @@
+use std::io::{self, Write};
 use std::path::Path;
 
 use sha1::{Digest, Sha1};
 
-use crate::codec::{write_bencode_bytes, write_bencode_string, write_bencode_uint};
+use crate::codec::{
+    write_bencode_bytes, write_bencode_kv_str, write_bencode_kv_uint, write_bencode_opt_str,
+    write_bencode_string,
+};
 use crate::error::{TrError, TrResult};
-use crate::hash::{SHA1_HASH_SIZE, hash_tr_files};
+use crate::hash::{SHA1_HASH_SIZE, hash_tr_files, sha1_hex, validate_n_jobs};
 use crate::progress::ProgressReporter;
 use crate::tr_file::{TrFile, write_bencode_file_list};
 use crate::walk::{WalkMode, walk_target};
@@ -23,13 +27,18 @@ pub type TrConfig = CreateOptions;
 
 #[derive(Clone, Debug)]
 pub struct TrInfo {
-    files: Option<Vec<TrFile>>,
-    length: Option<usize>,
-    name: Option<String>,
+    layout: FileLayout,
+    name: String,
     piece_length: usize,
     pieces: Vec<u8>,
     private: bool,
     source: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+enum FileLayout {
+    Single { length: usize },
+    Multi(Vec<TrFile>),
 }
 
 fn is_safe_path_segment(segment: &str) -> bool {
@@ -91,14 +100,10 @@ impl TrInfo {
                 "piece length must be greater than zero",
             )));
         }
-        if tr_config.n_jobs == 0 {
-            return Err(TrError::InvalidConfig(String::from(
-                "number of jobs must be greater than zero",
-            )));
-        }
-
+        validate_n_jobs(tr_config.n_jobs)?;
         let base_path = target_path.as_ref();
         let walked = walk_target(base_path, tr_config.walk_mode)?;
+        total_file_length(&walked.files)?;
         let pieces = hash_tr_files(
             base_path,
             &walked.files,
@@ -179,9 +184,12 @@ impl TrInfo {
         validate_piece_layout(piece_length, &pieces, total_length)?;
 
         Ok(Self {
-            files,
-            length,
-            name: Some(name),
+            layout: match (files, length) {
+                (Some(files), None) => FileLayout::Multi(files),
+                (None, Some(length)) => FileLayout::Single { length },
+                _ => unreachable!("validated file layout"),
+            },
+            name,
             piece_length,
             pieces,
             private,
@@ -190,15 +198,21 @@ impl TrInfo {
     }
 
     pub fn files(&self) -> Option<&[TrFile]> {
-        self.files.as_deref()
+        match &self.layout {
+            FileLayout::Multi(files) => Some(files),
+            _ => None,
+        }
     }
 
     pub fn length(&self) -> Option<usize> {
-        self.length
+        match self.layout {
+            FileLayout::Single { length } => Some(length),
+            _ => None,
+        }
     }
 
     pub fn name(&self) -> Option<&str> {
-        self.name.as_deref()
+        Some(&self.name)
     }
 
     pub fn piece_length(&self) -> usize {
@@ -218,50 +232,66 @@ impl TrInfo {
     }
 
     pub fn get_name(&self) -> TrResult<String> {
-        self.name()
-            .map(str::to_owned)
-            .ok_or(TrError::MissingField("name"))
+        Ok(self.name.clone())
     }
 
-    pub(crate) fn write_bencode(&self, out: &mut Vec<u8>) {
-        out.push(b'd');
-        if let Some(files) = &self.files {
-            write_bencode_string(out, "files");
-            write_bencode_file_list(out, files);
+    /// Returns the combined length of all files, in bytes.
+    pub fn total_length(&self) -> usize {
+        match &self.layout {
+            FileLayout::Single { length } => *length,
+            FileLayout::Multi(files) => total_file_length(files).expect("validated total length"),
         }
-        if let Some(length) = self.length {
-            write_bencode_string(out, "length");
-            write_bencode_uint(out, length);
+    }
+
+    /// Returns the number of SHA-1 piece hashes.
+    pub fn piece_count(&self) -> usize {
+        self.pieces.len() / SHA1_HASH_SIZE
+    }
+
+    pub(crate) fn write_bencode(&self, out: &mut dyn Write) -> io::Result<()> {
+        out.write_all(b"d")?;
+        match &self.layout {
+            FileLayout::Multi(files) => {
+                write_bencode_string(out, "files")?;
+                write_bencode_file_list(out, files)?;
+            }
+            FileLayout::Single { length } => write_bencode_kv_uint(out, "length", *length)?,
         }
-        if let Some(name) = &self.name {
-            write_bencode_string(out, "name");
-            write_bencode_string(out, name);
-        }
-        write_bencode_string(out, "piece length");
-        write_bencode_uint(out, self.piece_length);
-        write_bencode_string(out, "pieces");
-        write_bencode_bytes(out, &self.pieces);
+        write_bencode_kv_str(out, "name", &self.name)?;
+        write_bencode_kv_uint(out, "piece length", self.piece_length)?;
+        write_bencode_string(out, "pieces")?;
+        write_bencode_bytes(out, &self.pieces)?;
         if self.private {
-            write_bencode_string(out, "private");
-            write_bencode_uint(out, 1);
+            write_bencode_kv_uint(out, "private", 1)?;
         }
-        if let Some(source) = &self.source {
-            write_bencode_string(out, "source");
-            write_bencode_string(out, source);
-        }
-        out.push(b'e');
+        write_bencode_opt_str(out, "source", self.source())?;
+        out.write_all(b"e")
     }
 
     pub fn bencode(&self) -> Vec<u8> {
         let mut bcode = Vec::with_capacity(self.pieces.len().saturating_add(128));
-        self.write_bencode(&mut bcode);
+        self.write_bencode(&mut bcode)
+            .expect("writing to Vec cannot fail");
         bcode
     }
 
     pub fn hash(&self) -> String {
         let mut hasher = Sha1::new();
-        hasher.update(self.bencode());
-        let result = hasher.finalize();
-        hex::encode(result)
+        self.write_bencode(&mut Sha1Writer(&mut hasher))
+            .expect("writing to Sha1 cannot fail");
+        sha1_hex(hasher)
+    }
+}
+
+struct Sha1Writer<'a>(&'a mut Sha1);
+
+impl Write for Sha1Writer<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }

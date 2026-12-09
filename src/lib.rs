@@ -13,7 +13,7 @@ mod walk;
 
 pub use error::{BencodeError, TrError, TrResult};
 pub use progress::ProgressReporter;
-pub use torrent::Torrent;
+pub use torrent::{Torrent, TorrentMetadata};
 pub use tr_file::TrFile;
 pub use tr_info::{CreateOptions, TrConfig, TrInfo};
 pub use verify::{FailedFile, VerificationOptions, VerificationReport};

@@ -18,38 +18,16 @@ pub(crate) const NAME_VERSION: &str =
     concat!(env!("CARGO_PKG_NAME"), " ", env!("TORRENTUTILSR_VERSION"));
 
 #[derive(Deserialize)]
+#[serde(default)]
 struct Config {
-    #[serde(default)]
     wait_exit: bool,
-
-    #[serde(default)]
     confirm_overwrite: bool,
-
-    #[serde(default = "default_n_jobs")]
     n_jobs: usize,
-
-    #[serde(default)]
     walk_mode: u8,
-
-    #[serde(default)]
     private: bool,
-
-    #[serde(default = "def_piece_size")]
     piece_size: u8,
-
-    #[serde(default)]
     source: Option<String>,
-
-    #[serde(default)]
     tracker_list: Vec<String>,
-}
-
-const fn def_piece_size() -> u8 {
-    DEF_PIECE_SIZE
-}
-
-const fn default_n_jobs() -> usize {
-    1
 }
 
 impl Default for Config {

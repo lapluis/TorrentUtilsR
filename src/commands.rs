@@ -4,7 +4,8 @@ use std::process::ExitCode;
 
 use chrono::Local;
 use torrent_utils::{
-    CreateOptions, ProgressReporter, Torrent, VerificationOptions, VerificationReport, WalkMode,
+    CreateOptions, ProgressReporter, Torrent, TorrentMetadata, TrInfo, VerificationOptions,
+    VerificationReport, WalkMode,
 };
 
 use crate::cli_output::{
@@ -86,33 +87,19 @@ fn run_info(input: &str, args: &Args) -> Result<(), CliError> {
     Ok(())
 }
 
-fn run_create(input: &str, args: &Args, config: &Config) -> Result<(), CliError> {
-    if !args.quiet {
-        outputln!(plain, "I:", " Create mode.");
+fn resolve_create_options(args: &Args, config: &Config) -> Result<CreateOptions, CliError> {
+    let piece_size = args.piece_size.unwrap_or(config.piece_size);
+    if !(14..=27).contains(&piece_size) {
+        return Err(CliError::error(
+            "Error: Piece size must be between 14 and 27.",
+        ));
     }
 
-    let piece_size = args.piece_size.unwrap_or(config.piece_size);
-    let piece_length = 1usize
-        << match piece_size {
-            14..=27 => piece_size,
-            _ => {
-                return Err(CliError::error(
-                    "Error: Piece size must be between 14 and 27.",
-                ));
-            }
-        };
+    let walk_mode = WalkMode::try_from(args.walk_mode.unwrap_or(config.walk_mode))
+        .map_err(|_| CliError::error("Error: Invalid walk mode."))?;
 
-    let walk_mode = match args.walk_mode.unwrap_or(config.walk_mode) {
-        0 => WalkMode::Default,
-        1 => WalkMode::Alphabetical,
-        2 => WalkMode::BreadthFirstAlphabetical,
-        3 => WalkMode::BreadthFirstLevel,
-        4 => WalkMode::FileSize,
-        _ => return Err(CliError::error("Error: Invalid walk mode.")),
-    };
-
-    let tr_config = CreateOptions {
-        piece_length,
+    Ok(CreateOptions {
+        piece_length: 1usize << piece_size,
         private: args.private || config.private,
         n_jobs: config.n_jobs,
         walk_mode,
@@ -121,54 +108,94 @@ fn run_create(input: &str, args: &Args, config: &Config) -> Result<(), CliError>
             .clone()
             .or_else(|| config.source.clone())
             .filter(|s| !s.is_empty()),
-    };
+    })
+}
 
-    let tracker_list = if args.announce.is_empty() {
+fn resolve_tracker_list(args: &Args, config: &Config) -> Vec<String> {
+    if args.announce.is_empty() {
         config.tracker_list.clone()
     } else if args.announce.iter().any(|s| s.is_empty()) {
         Vec::new()
     } else {
         args.announce.clone()
-    };
-
-    let torrent_path = match args.output.as_deref() {
-        Some(path) => {
-            if !is_torrent_path(path) {
-                return Err(CliError::error("Error: Output path must end with .torrent"));
-            }
-            let path_obj = Path::new(path);
-            let has_directory = path_obj
-                .parent()
-                .is_some_and(|parent| !parent.as_os_str().is_empty());
-            if path_obj.is_absolute() || has_directory {
-                path.to_string()
-            } else {
-                let target_path = Path::new(input);
-                let parent_path = target_path.parent().unwrap_or_else(|| Path::new("."));
-                parent_path.join(path).to_string_lossy().to_string()
-            }
-        }
-        None => {
-            let trimmed = input.trim_end_matches(['/', '\\']);
-            let base = if trimmed.is_empty() { input } else { trimmed };
-            format!("{base}.torrent")
-        }
-    };
-
-    let mut force_overwrite = args.force;
-    if !force_overwrite && Path::new(&torrent_path).exists() {
-        if config.confirm_overwrite && confirm_overwrite(&torrent_path) {
-            force_overwrite = true;
-        } else if config.confirm_overwrite {
-            return Err(CliError::warning(
-                "⚠ Creation cancelled; existing torrent file was not changed.",
-            ));
-        } else {
-            return Err(CliError::error(
-                "Error writing torrent file: File already exists, use -f to overwrite",
-            ));
-        }
     }
+}
+
+fn resolve_output_path(input: &str, output: Option<&str>) -> Result<String, CliError> {
+    let Some(path) = output else {
+        let trimmed = input.trim_end_matches(['/', '\\']);
+        let base = if trimmed.is_empty() { input } else { trimmed };
+        return Ok(format!("{base}.torrent"));
+    };
+
+    if !is_torrent_path(path) {
+        return Err(CliError::error("Error: Output path must end with .torrent"));
+    }
+
+    let path_obj = Path::new(path);
+    let has_directory = path_obj
+        .parent()
+        .is_some_and(|parent| !parent.as_os_str().is_empty());
+    if path_obj.is_absolute() || has_directory {
+        return Ok(path.to_string());
+    }
+
+    let parent_path = Path::new(input).parent().unwrap_or_else(|| Path::new("."));
+    Ok(parent_path.join(path).to_string_lossy().to_string())
+}
+
+fn resolve_overwrite_policy(
+    torrent_path: &str,
+    force: bool,
+    confirm: bool,
+) -> Result<bool, CliError> {
+    if force || !Path::new(torrent_path).exists() {
+        return Ok(force);
+    }
+    if !confirm {
+        return Err(CliError::error(
+            "Error writing torrent file: File already exists, use -f to overwrite",
+        ));
+    }
+    if confirm_overwrite(torrent_path) {
+        return Ok(true);
+    }
+    Err(CliError::warning(
+        "⚠ Creation cancelled; existing torrent file was not changed.",
+    ))
+}
+
+fn build_torrent_metadata(args: &Args, tracker_list: Vec<String>) -> TorrentMetadata {
+    let announce = tracker_list.first().cloned();
+    let announce_list = if tracker_list.is_empty() {
+        None
+    } else {
+        Some(tracker_list.into_iter().map(|url| vec![url]).collect())
+    };
+
+    TorrentMetadata {
+        announce,
+        announce_list,
+        comment: args.comment.clone(),
+        created_by: Some(NAME_VERSION.to_string()),
+        creation_date: if args.no_date {
+            None
+        } else {
+            Some(Local::now().timestamp())
+        },
+        encoding: Some(String::from("UTF-8")),
+    }
+}
+
+fn run_create(input: &str, args: &Args, config: &Config) -> Result<(), CliError> {
+    if !args.quiet {
+        outputln!(plain, "I:", " Create mode.");
+    }
+
+    let create_options = resolve_create_options(args, config)?;
+    let torrent_path = resolve_output_path(input, args.output.as_deref())?;
+    let force_overwrite =
+        resolve_overwrite_policy(&torrent_path, args.force, config.confirm_overwrite)?;
 
     if !args.quiet {
         outputln!(label, "Target:", "  {input}");
@@ -177,38 +204,20 @@ fn run_create(input: &str, args: &Args, config: &Config) -> Result<(), CliError>
             label,
             "Piece Length:",
             " {} bytes [{}]",
-            tr_config.piece_length,
-            human_size(tr_config.piece_length)
+            create_options.piece_length,
+            human_size(create_options.piece_length)
         );
-        if tr_config.private {
+        if create_options.private {
             println!("Private Torrent");
         }
     }
 
-    let announce_list: Vec<Vec<String>> =
-        tracker_list.iter().map(|url| vec![url.clone()]).collect();
-
-    let mut torrent = Torrent::new(
-        announce_list.first().and_then(|tier| tier.first()).cloned(),
-        if announce_list.is_empty() {
-            None
-        } else {
-            Some(announce_list)
-        },
-        args.comment.clone(),
-        Some(NAME_VERSION.to_string()),
-        if args.no_date {
-            None
-        } else {
-            Some(Local::now().timestamp())
-        },
-        Some(String::from("UTF-8")),
-    );
-
-    with_progress(args.quiet, |reporter| {
-        torrent.create_torrent(input, &tr_config, reporter)
+    let metadata = build_torrent_metadata(args, resolve_tracker_list(args, config));
+    let info = with_progress(args.quiet, |reporter| {
+        TrInfo::new(input, &create_options, reporter)
     })
     .map_err(|e| CliError::error(format!("Error creating torrent: {e}")))?;
+    let torrent = Torrent::from_metadata(metadata, info);
 
     torrent
         .write_to_file(torrent_path, force_overwrite)
@@ -242,18 +251,21 @@ fn run_verify(inputs: &[String], args: &Args, config: &Config) -> Result<ExitCod
 
     let base_path = Path::new(target_path);
     let name = base_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let tr_name = tr_info.get_name().unwrap_or(String::from("<unknown>"));
+    let tr_name = tr_info.name().unwrap_or("<unknown>");
     if name != tr_name {
         return Err(CliError::error(format!(
             "Error: Target name '{name}' does not match torrent name '{tr_name}'"
         )));
     }
 
-    let full_path = base_path.parent().unwrap_or_else(|| Path::new(""));
-    if !full_path.join(&tr_name).exists() {
+    let resolved_target = base_path
+        .parent()
+        .unwrap_or_else(|| Path::new(""))
+        .join(tr_name);
+    if !resolved_target.exists() {
         return Err(CliError::error(format!(
             "Error: Target path '{}' does not exist",
-            full_path.join(&tr_name).display()
+            resolved_target.display()
         )));
     }
 
@@ -282,7 +294,8 @@ fn confirm_overwrite(torrent_path: &str) -> bool {
         return false;
     }
 
-    matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+    let answer = answer.trim();
+    answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes")
 }
 
 fn print_verification_report(report: &VerificationReport) {

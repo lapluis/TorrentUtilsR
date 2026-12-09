@@ -1,6 +1,7 @@
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use crate::codec::{write_bencode_string, write_bencode_string_list, write_bencode_uint};
+use crate::codec::{write_bencode_kv_uint, write_bencode_string, write_bencode_string_list};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TrFile {
@@ -22,13 +23,12 @@ impl TrFile {
         &self.path
     }
 
-    fn write_bencode(&self, out: &mut Vec<u8>) {
-        out.push(b'd');
-        write_bencode_string(out, "length");
-        write_bencode_uint(out, self.length);
-        write_bencode_string(out, "path");
-        write_bencode_string_list(out, &self.path);
-        out.push(b'e');
+    fn write_bencode(&self, out: &mut dyn Write) -> io::Result<()> {
+        out.write_all(b"d")?;
+        write_bencode_kv_uint(out, "length", self.length)?;
+        write_bencode_string(out, "path")?;
+        write_bencode_string_list(out, &self.path)?;
+        out.write_all(b"e")
     }
 
     pub fn join_full_path(&self, base_path: &Path) -> PathBuf {
@@ -40,10 +40,10 @@ impl TrFile {
     }
 }
 
-pub(crate) fn write_bencode_file_list(out: &mut Vec<u8>, list: &[TrFile]) {
-    out.push(b'l');
+pub(crate) fn write_bencode_file_list(out: &mut dyn Write, list: &[TrFile]) -> io::Result<()> {
+    out.write_all(b"l")?;
     for item in list {
-        item.write_bencode(out);
+        item.write_bencode(out)?;
     }
-    out.push(b'e');
+    out.write_all(b"e")
 }

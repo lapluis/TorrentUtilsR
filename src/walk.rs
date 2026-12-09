@@ -53,55 +53,71 @@ pub(crate) fn walk_target(target_path: &Path, walk_mode: WalkMode) -> TrResult<W
                 base_path.display()
             ))
         })?;
-    let mut single_file = false;
-
     let base_metadata = metadata(base_path)?;
-    let mut tr_files: Vec<TrFile> = Vec::new();
-
-    if base_metadata.is_file() {
-        single_file = true;
-        let file_len = usize::try_from(base_metadata.len()).map_err(|_| {
-            TrError::InvalidTorrent(String::from("file size exceeds platform limit"))
-        })?;
-        tr_files.push(TrFile::new(file_len, Vec::new()));
+    let single_file = base_metadata.is_file();
+    let mut tr_files = if single_file {
+        vec![TrFile::new(
+            checked_file_len(base_metadata.len())?,
+            Vec::new(),
+        )]
     } else if base_metadata.is_dir() {
-        for entry in WalkDir::new(base_path).follow_links(true) {
-            let entry = entry.map_err(std::io::Error::from)?;
-            if entry.file_type().is_file() {
-                let entry_metadata = entry.metadata().map_err(std::io::Error::from)?;
-                let rel = entry.path().strip_prefix(base_path).map_err(|_| {
-                    TrError::InvalidPath(String::from("Failed to create relative path"))
-                })?;
-                let mut relative_path = Vec::new();
-                for component in rel.components() {
-                    match component {
-                        Component::Normal(segment) => {
-                            let segment = segment.to_str().ok_or_else(|| {
-                                TrError::InvalidPath(String::from("Path contains invalid UTF-8"))
-                            })?;
-                            relative_path.push(segment.to_owned());
-                        }
-                        _ => {
-                            return Err(TrError::InvalidPath(format!(
-                                "Unexpected path component in relative path: {}",
-                                rel.display()
-                            )));
-                        }
-                    }
-                }
-
-                let file_len = usize::try_from(entry_metadata.len()).map_err(|_| {
-                    TrError::InvalidTorrent(String::from("file size exceeds platform limit"))
-                })?;
-                tr_files.push(TrFile::new(file_len, relative_path));
-            }
-        }
+        collect_dir_files(base_path)?
     } else {
-        return Err(TrError::InvalidPath(String::from(
-            "Target path is neither a file nor a directory",
-        )));
-    }
+        return Err(TrError::InvalidPath(
+            "Target path is neither a file nor a directory".into(),
+        ));
+    };
+    sort_files(&mut tr_files, walk_mode);
+    Ok(WalkedFiles {
+        name: name.to_owned(),
+        single_file,
+        files: tr_files,
+    })
+}
 
+fn checked_file_len(len: u64) -> TrResult<usize> {
+    usize::try_from(len)
+        .map_err(|_| TrError::InvalidTorrent("file size exceeds platform limit".into()))
+}
+
+fn collect_dir_files(base_path: &Path) -> TrResult<Vec<TrFile>> {
+    let mut files = Vec::new();
+    for entry in WalkDir::new(base_path).follow_links(true) {
+        let entry = entry.map_err(std::io::Error::from)?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let entry_metadata = entry.metadata().map_err(std::io::Error::from)?;
+        let rel = entry
+            .path()
+            .strip_prefix(base_path)
+            .map_err(|_| TrError::InvalidPath("Failed to create relative path".into()))?;
+        files.push(TrFile::new(
+            checked_file_len(entry_metadata.len())?,
+            relative_path_segments(rel)?,
+        ));
+    }
+    Ok(files)
+}
+
+fn relative_path_segments(rel: &Path) -> TrResult<Vec<String>> {
+    rel.components()
+        .map(|component| {
+            let Component::Normal(segment) = component else {
+                return Err(TrError::InvalidPath(format!(
+                    "Unexpected path component in relative path: {}",
+                    rel.display()
+                )));
+            };
+            segment
+                .to_str()
+                .map(str::to_owned)
+                .ok_or_else(|| TrError::InvalidPath("Path contains invalid UTF-8".into()))
+        })
+        .collect()
+}
+
+fn sort_files(tr_files: &mut [TrFile], walk_mode: WalkMode) {
     match walk_mode {
         WalkMode::Default => {}
         WalkMode::Alphabetical => {
@@ -117,12 +133,22 @@ pub(crate) fn walk_target(target_path: &Path, walk_mode: WalkMode) -> TrResult<W
             tr_files.sort_by_key(|file| cmp::Reverse(file.length()));
         }
     }
+}
 
-    Ok(WalkedFiles {
-        name: name.to_string(),
-        single_file,
-        files: tr_files,
-    })
+impl TryFrom<u8> for WalkMode {
+    type Error = TrError;
+    fn try_from(value: u8) -> TrResult<Self> {
+        match value {
+            0 => Ok(Self::Default),
+            1 => Ok(Self::Alphabetical),
+            2 => Ok(Self::BreadthFirstAlphabetical),
+            3 => Ok(Self::BreadthFirstLevel),
+            4 => Ok(Self::FileSize),
+            _ => Err(TrError::InvalidConfig(format!(
+                "invalid walk mode: {value}"
+            ))),
+        }
+    }
 }
 
 #[cfg(test)]

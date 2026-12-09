@@ -1,12 +1,12 @@
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rayon::{ThreadPoolBuilder, prelude::*};
 use sha1::{Digest, Sha1};
 
 use crate::error::{TrError, TrResult};
-use crate::piece::{FileHashInfo, calc_piece_file_info};
+use crate::piece::{FileHashInfo, PieceLayout, calc_piece_layout};
 use crate::progress::{ProgressGuard, ProgressReporter};
 use crate::tr_file::TrFile;
 
@@ -20,15 +20,20 @@ pub(crate) fn hash_tr_files(
     n_jobs: usize,
     progress: Option<&dyn ProgressReporter>,
 ) -> TrResult<Vec<u8>> {
-    let piece_file_info = calc_piece_file_info(tr_files, chunk_size);
+    validate_n_jobs(n_jobs)?;
+    let piece_file_info = calc_piece_layout(tr_files, chunk_size)?;
+    let f_path_list = tr_files
+        .iter()
+        .map(|file| file.join_full_path(base_path))
+        .collect::<Vec<_>>();
     let pieces_count = piece_file_info.len();
     let mut progress = ProgressGuard::begin(progress, pieces_count);
 
     let piece_slices = hash_piece_file(
         chunk_size,
         &piece_file_info,
-        tr_files,
-        base_path,
+        &f_path_list,
+        None,
         &progress,
         n_jobs,
     )?;
@@ -45,29 +50,27 @@ pub(crate) fn hash_tr_files(
 
 pub(crate) fn hash_piece_file(
     piece_length: usize,
-    piece_file_info: &[Vec<FileHashInfo>],
-    tr_files: &[TrFile],
-    base_path: &Path,
+    piece_file_info: &PieceLayout,
+    f_path_list: &[PathBuf],
+    selected: Option<&[usize]>,
     progress: &ProgressGuard<'_>,
     n_jobs: usize,
 ) -> TrResult<Vec<[u8; SHA1_HASH_SIZE]>> {
-    if piece_file_info.is_empty() {
+    validate_n_jobs(n_jobs)?;
+    let piece_count = selected.map_or(piece_file_info.len(), |indices| indices.len());
+    if piece_file_info.is_empty() || piece_count == 0 {
         return Ok(Vec::new());
     }
-
-    let f_path_list: Vec<_> = tr_files
-        .iter()
-        .map(|tr_file| tr_file.join_full_path(base_path))
-        .collect();
-
+    let n_jobs = n_jobs.min(piece_count);
+    let piece_at = |index| piece_file_info.piece(selected.map_or(index, |indices| indices[index]));
     let buf_size = piece_length.clamp(1, MAX_READ_BUFFER_SIZE);
 
-    if n_jobs == 1 {
+    if n_jobs == 1 || piece_count <= 1 {
         let mut reader = SequentialFileReader::new();
         let mut buf = vec![0u8; buf_size];
         return hash_piece_chunk(
-            piece_file_info,
-            &f_path_list,
+            (0..piece_count).map(piece_at),
+            f_path_list,
             &mut reader,
             &mut buf,
             progress,
@@ -79,9 +82,9 @@ pub(crate) fn hash_piece_file(
     const CHUNKS_PER_WORKER: usize = 4;
     let chunk_count = n_jobs
         .saturating_mul(CHUNKS_PER_WORKER)
-        .min(piece_file_info.len())
+        .min(piece_count)
         .max(1);
-    let chunk_size = piece_file_info.len().div_ceil(chunk_count);
+    let chunk_size = piece_count.div_ceil(chunk_count);
 
     let pool = ThreadPoolBuilder::new()
         .num_threads(n_jobs)
@@ -89,12 +92,20 @@ pub(crate) fn hash_piece_file(
         .map_err(|e| TrError::ThreadPool(format!("failed to create: {e}")))?;
 
     pool.install(|| {
-        piece_file_info
-            .par_chunks(chunk_size)
+        (0..piece_count.div_ceil(chunk_size))
+            .into_par_iter()
             .map_init(
                 || (SequentialFileReader::new(), vec![0u8; buf_size]),
-                |(reader, buf), piece_chunk| {
-                    hash_piece_chunk(piece_chunk, &f_path_list, reader, buf, progress)
+                |(reader, buf), chunk_index| {
+                    let start = chunk_index * chunk_size;
+                    let end = start + (piece_count - start).min(chunk_size);
+                    hash_piece_chunk(
+                        (start..end).map(piece_at),
+                        f_path_list,
+                        reader,
+                        buf,
+                        progress,
+                    )
                 },
             )
             .collect::<TrResult<Vec<_>>>()
@@ -102,9 +113,9 @@ pub(crate) fn hash_piece_file(
     })
 }
 
-fn hash_piece_chunk(
-    piece_chunk: &[Vec<FileHashInfo>],
-    f_path_list: &[std::path::PathBuf],
+fn hash_piece_chunk<'a>(
+    piece_chunk: impl ExactSizeIterator<Item = &'a [FileHashInfo]>,
+    f_path_list: &[PathBuf],
     reader: &mut SequentialFileReader,
     buf: &mut [u8],
     progress: &ProgressGuard<'_>,
@@ -138,13 +149,17 @@ fn hash_piece_chunk(
     Ok(hashes)
 }
 
-pub(crate) fn split_hash_pieces(piece: &[u8]) -> Vec<[u8; SHA1_HASH_SIZE]> {
-    let layer_count = piece.len() / SHA1_HASH_SIZE;
-    let mut slices: Vec<[u8; SHA1_HASH_SIZE]> = vec![[0u8; SHA1_HASH_SIZE]; layer_count];
-    for i in 0..layer_count {
-        slices[i].copy_from_slice(&piece[i * SHA1_HASH_SIZE..(i + 1) * SHA1_HASH_SIZE]);
+pub(crate) fn sha1_hex(hasher: Sha1) -> String {
+    hex::encode(hasher.finalize())
+}
+
+pub(crate) fn validate_n_jobs(n_jobs: usize) -> TrResult<()> {
+    if n_jobs == 0 {
+        return Err(TrError::InvalidConfig(
+            "number of jobs must be greater than zero".into(),
+        ));
     }
-    slices
+    Ok(())
 }
 
 struct SequentialFileReader {
@@ -169,7 +184,7 @@ impl SequentialFileReader {
         offset: u64,
         buf: &mut [u8],
     ) -> TrResult<()> {
-        if self.file_index != Some(file_index) {
+        if self.file.is_none() || self.file_index != Some(file_index) {
             self.file = Some(File::open(path)?);
             self.file_index = Some(file_index);
             self.next_offset = 0;
@@ -179,7 +194,11 @@ impl SequentialFileReader {
         if self.next_offset != offset {
             file.seek(SeekFrom::Start(offset))?;
         }
-        file.read_exact(buf)?;
+        if let Err(err) = file.read_exact(buf) {
+            self.file = None;
+            self.next_offset = 0;
+            return Err(err.into());
+        }
         self.next_offset = offset + buf.len() as u64;
         Ok(())
     }

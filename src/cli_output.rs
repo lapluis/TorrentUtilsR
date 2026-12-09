@@ -1,7 +1,7 @@
 use std::fmt::Arguments;
 use std::io::{IsTerminal, Write, stderr, stdout};
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use anstyle_progress::{TermProgress, supports_term_progress};
 use indicatif::{ProgressBar, ProgressStyle};
@@ -42,6 +42,19 @@ impl OutputStyle {
     }
 }
 
+#[derive(Clone, Copy)]
+struct MessageStyle {
+    output: OutputStyle,
+    color_detail: bool,
+    newline: bool,
+}
+
+struct Message<'a> {
+    style: MessageStyle,
+    prefix: Arguments<'a>,
+    detail: Arguments<'a>,
+}
+
 pub(crate) fn print(
     stream: OutputStream,
     style: OutputStyle,
@@ -50,58 +63,43 @@ pub(crate) fn print(
     color_detail: bool,
     newline: bool,
 ) {
+    let message = Message {
+        style: MessageStyle {
+            output: style,
+            color_detail,
+            newline,
+        },
+        prefix,
+        detail,
+    };
+
     match stream {
         OutputStream::Stdout => {
             let stdout = stdout();
-            write_message(
-                stdout.lock(),
-                stdout.is_terminal(),
-                style,
-                prefix,
-                detail,
-                color_detail,
-                newline,
-            );
+            write_message(stdout.lock(), stdout.is_terminal(), &message);
         }
         OutputStream::Stderr => {
             let stderr = stderr();
-            write_message(
-                stderr.lock(),
-                stderr.is_terminal(),
-                style,
-                prefix,
-                detail,
-                color_detail,
-                newline,
-            );
+            write_message(stderr.lock(), stderr.is_terminal(), &message);
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn write_message(
-    mut output: impl Write,
-    is_terminal: bool,
-    style: OutputStyle,
-    prefix: Arguments<'_>,
-    detail: Arguments<'_>,
-    color_detail: bool,
-    newline: bool,
-) {
-    let color = style.ansi();
+fn write_message(mut output: impl Write, is_terminal: bool, message: &Message<'_>) {
+    let color = message.style.output.ansi();
     let colored = is_terminal && !color.is_empty();
     if colored {
         let _ = write!(output, "{color}");
     }
-    let _ = output.write_fmt(prefix);
-    if colored && !color_detail {
+    let _ = output.write_fmt(message.prefix);
+    if colored && !message.style.color_detail {
         let _ = write!(output, "{COLOR_RESET}");
     }
-    let _ = output.write_fmt(detail);
-    if colored && color_detail {
+    let _ = output.write_fmt(message.detail);
+    if colored && message.style.color_detail {
         let _ = write!(output, "{COLOR_RESET}");
     }
-    if newline {
+    if message.style.newline {
         let _ = writeln!(output);
     }
 }
@@ -265,11 +263,16 @@ impl CliProgress {
         }
     }
 
+    fn bar_read(&self) -> RwLockReadGuard<'_, Option<ProgressBar>> {
+        self.bar.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn bar_write(&self) -> RwLockWriteGuard<'_, Option<ProgressBar>> {
+        self.bar.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn take_bar(&self) -> Option<ProgressBar> {
-        match self.bar.write() {
-            Ok(mut bar) => bar.take(),
-            Err(poisoned) => poisoned.into_inner().take(),
-        }
+        self.bar_write().take()
     }
 
     fn clear_terminal(&self) {
@@ -277,6 +280,13 @@ impl CliProgress {
             write_terminal_progress(TermProgress::remove());
         }
         self.last_percent.store(NO_PERCENT, Ordering::Release);
+    }
+
+    fn cleanup(&self) {
+        if let Some(bar) = self.take_bar() {
+            bar.finish_and_clear();
+        }
+        self.clear_terminal();
     }
 }
 
@@ -290,38 +300,32 @@ impl ProgressReporter for CliProgress {
             .expect("the progress bar template is valid")
             .progress_chars("#>-"),
         );
-        *self.bar.write().expect("progress lock poisoned") = Some(pb);
-
-        if self.terminal_enabled.swap(false, Ordering::AcqRel) {
-            write_terminal_progress(TermProgress::remove());
-        }
+        *self.bar_write() = Some(pb);
+        self.clear_terminal();
 
         let enabled = total > 0 && supports_term_progress(stderr().is_terminal());
         if enabled {
             self.last_percent.store(0, Ordering::Release);
             self.terminal_enabled.store(true, Ordering::Release);
             write_terminal_progress(TermProgress::start().percent(0));
-        } else {
-            self.last_percent.store(NO_PERCENT, Ordering::Release);
         }
     }
 
     fn advance(&self, delta: usize) {
         let percent = {
-            let bar = self.bar.read().expect("progress lock poisoned");
+            let bar = self.bar_read();
             let Some(pb) = bar.as_ref() else {
                 return;
             };
             pb.inc(delta as u64);
+            if !self.terminal_enabled.load(Ordering::Acquire) {
+                return;
+            }
             progress_percent(pb.position(), pb.length().unwrap_or_default())
         };
         let Some(percent) = percent else {
             return;
         };
-
-        if !self.terminal_enabled.load(Ordering::Acquire) {
-            return;
-        }
 
         let mut prev = self.last_percent.load(Ordering::Acquire);
         while prev == NO_PERCENT || percent > prev {
@@ -357,27 +361,13 @@ impl ProgressReporter for CliProgress {
     }
 
     fn abandon(&self) {
-        if let Some(pb) = self.take_bar() {
-            pb.finish_and_clear();
-        }
-        self.clear_terminal();
+        self.cleanup();
     }
 }
 
 impl Drop for CliProgress {
     fn drop(&mut self) {
-        if *self.terminal_enabled.get_mut() {
-            write_terminal_progress(TermProgress::remove());
-            *self.terminal_enabled.get_mut() = false;
-        }
-
-        let bar = match self.bar.get_mut() {
-            Ok(bar) => bar,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        if let Some(pb) = bar.take() {
-            pb.finish_and_clear();
-        }
+        self.cleanup();
     }
 }
 

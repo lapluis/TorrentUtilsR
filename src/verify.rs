@@ -1,10 +1,9 @@
-use std::collections::HashSet;
 use std::fs::metadata;
 use std::path::Path;
 
 use crate::error::{TrError, TrResult};
-use crate::hash::{SHA1_HASH_SIZE, hash_piece_file, split_hash_pieces};
-use crate::piece::calc_piece_file_info;
+use crate::hash::{SHA1_HASH_SIZE, hash_piece_file, validate_n_jobs};
+use crate::piece::{FileHashInfo, calc_piece_layout};
 use crate::progress::{ProgressGuard, ProgressReporter};
 use crate::tr_file::TrFile;
 use crate::tr_info::{TrInfo, total_file_length, validate_piece_layout};
@@ -50,10 +49,27 @@ impl VerificationReport {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileStatus {
+    Ok,
+    Failed,
+    MissingOrSizeMismatch,
+}
+
 struct FailedInfo {
-    files: HashSet<usize>,
-    files_known: HashSet<usize>,
-    pieces: HashSet<usize>,
+    files: Vec<FileStatus>,
+    pieces: Vec<bool>,
+}
+
+impl FailedInfo {
+    fn mark_piece_failed(&mut self, index: usize, piece: &[FileHashInfo]) {
+        self.pieces[index] = true;
+        for span in piece {
+            if self.files[span.file_index] == FileStatus::Ok {
+                self.files[span.file_index] = FileStatus::Failed;
+            }
+        }
+    }
 }
 
 impl TrInfo {
@@ -63,11 +79,7 @@ impl TrInfo {
         options: &VerificationOptions,
         progress: Option<&dyn ProgressReporter>,
     ) -> TrResult<VerificationReport> {
-        if options.n_jobs == 0 {
-            return Err(TrError::InvalidConfig(String::from(
-                "number of jobs must be greater than zero",
-            )));
-        }
+        validate_n_jobs(options.n_jobs)?;
 
         let base_path = target_path.as_ref();
         let single_file;
@@ -84,10 +96,10 @@ impl TrInfo {
 
         let total_length = total_file_length(tr_files)?;
         validate_piece_layout(self.piece_length(), self.pieces(), total_length)?;
-        let piece_slices = split_hash_pieces(self.pieces());
+        let (piece_slices, _) = self.pieces().as_chunks::<SHA1_HASH_SIZE>();
 
         let failed_info = verify_tr_files(
-            &piece_slices,
+            piece_slices,
             tr_files,
             base_path,
             self.piece_length(),
@@ -95,15 +107,20 @@ impl TrInfo {
             progress,
         )?;
 
-        let total_pieces = piece_slices.len();
+        let total_pieces = self.piece_count();
         let total_files = tr_files.len();
-        let mut failed_pieces: Vec<usize> = failed_info.pieces.iter().copied().collect();
-        failed_pieces.sort_unstable();
-        let mut failed_file_indexes: Vec<usize> = failed_info.files.iter().copied().collect();
-        failed_file_indexes.sort_unstable();
-        let failed_files = failed_file_indexes
-            .into_iter()
-            .map(|file_index| {
+        let failed_pieces = failed_info
+            .pieces
+            .iter()
+            .enumerate()
+            .filter_map(|(index, failed)| failed.then_some(index))
+            .collect();
+        let failed_files = failed_info
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(_, status)| **status != FileStatus::Ok)
+            .map(|(file_index, status)| {
                 let tr_file = &tr_files[file_index];
                 let path = if tr_file.path().is_empty() {
                     self.get_name()?
@@ -114,7 +131,7 @@ impl TrInfo {
                     index: file_index,
                     path,
                     length: tr_file.length(),
-                    missing_or_size_mismatch: failed_info.files_known.contains(&file_index),
+                    missing_or_size_mismatch: *status == FileStatus::MissingOrSizeMismatch,
                 })
             })
             .collect::<TrResult<Vec<_>>>()?;
@@ -136,71 +153,57 @@ fn verify_tr_files(
     n_jobs: usize,
     progress: Option<&dyn ProgressReporter>,
 ) -> TrResult<FailedInfo> {
-    let piece_file_info = calc_piece_file_info(tr_files, piece_length);
-
-    let mut failed_info = FailedInfo {
-        files: HashSet::new(),
-        files_known: HashSet::new(),
-        pieces: HashSet::new(),
-    };
+    let piece_file_info = calc_piece_layout(tr_files, piece_length)?;
     let pieces_count = piece_slices.len();
     let mut progress = ProgressGuard::begin(progress, pieces_count);
-
-    let mut file_status = Vec::with_capacity(tr_files.len());
-    for (file_index, tr_file) in tr_files.iter().enumerate() {
-        let f_path = tr_file.join_full_path(base_path);
-        let file_ok = metadata(&f_path)
-            .ok()
-            .is_some_and(|meta| meta.is_file() && meta.len() == tr_file.length() as u64);
-        if !file_ok {
-            failed_info.files_known.insert(file_index);
-            failed_info.files.insert(file_index);
-        }
-        file_status.push(file_ok);
-    }
-
-    for (i, piece) in piece_file_info.iter().enumerate() {
-        let files_ok = piece
-            .iter()
-            .all(|file_hash_info| file_status[file_hash_info.file_index]);
-        if !files_ok {
-            failed_info.pieces.insert(i);
-            for file_hash_info in piece {
-                failed_info.files.insert(file_hash_info.file_index);
+    let f_path_list = tr_files
+        .iter()
+        .map(|file| file.join_full_path(base_path))
+        .collect::<Vec<_>>();
+    let files = tr_files
+        .iter()
+        .zip(&f_path_list)
+        .map(|(file, path)| {
+            if metadata(path)
+                .ok()
+                .is_some_and(|meta| meta.is_file() && meta.len() == file.length() as u64)
+            {
+                FileStatus::Ok
+            } else {
+                FileStatus::MissingOrSizeMismatch
             }
+        })
+        .collect();
+    let mut failed_info = FailedInfo {
+        files,
+        pieces: vec![false; pieces_count],
+    };
+    let mut pieces_to_check = Vec::with_capacity(pieces_count);
+    for (index, piece) in piece_file_info.iter().enumerate() {
+        if piece
+            .iter()
+            .any(|span| failed_info.files[span.file_index] == FileStatus::MissingOrSizeMismatch)
+        {
+            failed_info.mark_piece_failed(index, piece);
             progress.advance(1);
+        } else {
+            pieces_to_check.push(index);
         }
     }
-
-    let pieces_to_check_count = pieces_count - failed_info.pieces.len();
-    let mut pieces_to_check = Vec::with_capacity(pieces_to_check_count);
-    let mut filtered_piece_file_info = Vec::with_capacity(pieces_to_check_count);
-    for (i, piece_info) in piece_file_info.into_iter().enumerate() {
-        if !failed_info.pieces.contains(&i) {
-            pieces_to_check.push(i);
-            filtered_piece_file_info.push(piece_info);
-        }
-    }
-    let piece_file_info = filtered_piece_file_info;
 
     let calc_piece_slices = hash_piece_file(
         piece_length,
         &piece_file_info,
-        tr_files,
-        base_path,
+        &f_path_list,
+        Some(&pieces_to_check),
         &progress,
         n_jobs,
     )?;
-    for (i, piece_calc_hash) in calc_piece_slices.iter().enumerate() {
-        if *piece_calc_hash != piece_slices[pieces_to_check[i]] {
-            failed_info.pieces.insert(pieces_to_check[i]);
-            for file_hash_info in &piece_file_info[i] {
-                failed_info.files.insert(file_hash_info.file_index);
-            }
+    for (index, actual) in pieces_to_check.into_iter().zip(calc_piece_slices) {
+        if actual != piece_slices[index] {
+            failed_info.mark_piece_failed(index, piece_file_info.piece(index));
         }
     }
-
     progress.finish();
-
     Ok(failed_info)
 }

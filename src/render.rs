@@ -52,31 +52,20 @@ pub(crate) fn torrent_info(torrent: &Torrent) -> Vec<StyledLine> {
     if let Some(announce_list) = torrent.announce_list() {
         lines.push(vec![StyledSpan::label("  Announce List:")]);
         let pad = if announce_list.len() >= 10 { 2 } else { 1 };
-        let mut shown = 0;
-        let mut truncated = false;
-        for (tier_id, tier) in announce_list.iter().enumerate() {
-            let tier_str = if pad == 2 {
-                format!("{tier_id:02}")
-            } else {
-                format!("{tier_id}")
-            };
-            for url in tier {
-                if shown < MAX_DISPLAYED_ANNOUNCES {
-                    lines.push(labeled_line(
-                        format!("    Tier {tier_str}:"),
-                        format!(" {url}"),
-                    ));
-                    shown += 1;
-                } else {
-                    truncated = true;
-                    break;
-                }
-            }
-            if truncated {
-                break;
-            }
+        let announce_count: usize = announce_list.iter().map(Vec::len).sum();
+        for (tier_id, url) in announce_list
+            .iter()
+            .enumerate()
+            .flat_map(|(tier_id, tier)| tier.iter().map(move |url| (tier_id, url)))
+            .take(MAX_DISPLAYED_ANNOUNCES)
+        {
+            let tier_str = format!("{tier_id:0pad$}");
+            lines.push(labeled_line(
+                format!("    Tier {tier_str}:"),
+                format!(" {url}"),
+            ));
         }
-        if truncated {
+        if announce_count > MAX_DISPLAYED_ANNOUNCES {
             lines.push(vec![StyledSpan::plain(format!(
                 "    Truncated at {MAX_DISPLAYED_ANNOUNCES} announces..."
             ))]);
@@ -123,43 +112,29 @@ pub(crate) fn torrent_info(torrent: &Torrent) -> Vec<StyledLine> {
         ),
     ));
 
-    let total_length = if let Some(files) = info.files() {
-        files.iter().map(|f| f.length()).sum()
-    } else {
-        info.length().unwrap_or_default()
-    };
+    let total_length = info.total_length();
     lines.push(labeled_line(
         "  Length:",
         format!(" {} [{}]", total_length, human_size(total_length)),
     ));
 
-    let piece_count = if info.piece_length() > 0 {
-        total_length.div_ceil(info.piece_length())
-    } else {
-        0
-    };
-    lines.push(labeled_line("  Pieces:", format!(" {piece_count}")));
+    lines.push(labeled_line(
+        "  Pieces:",
+        format!(" {}", info.piece_count()),
+    ));
 
     if let Some(files) = info.files() {
         lines.push(labeled_line("  Files:", format!("  {}", files.len())));
         lines.push(vec![StyledSpan::label("  RelPath [Length]:")]);
-        let mut shown = 0;
-        let mut truncated = false;
-        for file in files {
-            if shown < MAX_DISPLAYED_FILES {
-                let path_str = file.path().join("/");
-                lines.push(vec![StyledSpan::plain(format!(
-                    "    - {path_str} [{} ({})]",
-                    file.length(),
-                    human_size(file.length())
-                ))]);
-                shown += 1;
-            } else {
-                truncated = true;
-                break;
-            }
+        for file in files.iter().take(MAX_DISPLAYED_FILES) {
+            let path_str = file.path().join("/");
+            lines.push(vec![StyledSpan::plain(format!(
+                "    - {path_str} [{} ({})]",
+                file.length(),
+                human_size(file.length())
+            ))]);
         }
-        if truncated {
+        if files.len() > MAX_DISPLAYED_FILES {
             lines.push(vec![StyledSpan::plain(format!(
                 "    Truncated at {MAX_DISPLAYED_FILES} files..."
             ))]);
@@ -224,22 +199,27 @@ impl FileTree {
     }
 
     fn insert_path(&mut self, segments: &[String], size: usize) {
-        if segments.is_empty() {
+        let Some((first, rest)) = segments.split_first() else {
+            return;
+        };
+
+        if rest.is_empty() {
+            if let Some(node) = self.children.get_mut(first.as_str()) {
+                node.length = Some(size);
+            } else {
+                self.children
+                    .insert(first.clone(), FileTree::new_file(first, size));
+            }
             return;
         }
-        if segments.len() == 1 {
-            self.children
-                .entry(segments[0].clone())
-                .and_modify(|n| {
-                    n.length = Some(size);
-                })
-                .or_insert_with(|| FileTree::new_file(&segments[0], size));
-        } else {
-            let dir = self
-                .children
-                .entry(segments[0].clone())
-                .or_insert_with(|| FileTree::new_dir(&segments[0]));
-            dir.insert_path(&segments[1..], size);
+
+        match self.children.get_mut(first.as_str()) {
+            Some(dir) => dir.insert_path(rest, size),
+            None => {
+                let mut dir = FileTree::new_dir(first);
+                dir.insert_path(rest, size);
+                self.children.insert(first.clone(), dir);
+            }
         }
     }
 
@@ -251,19 +231,18 @@ impl FileTree {
         root
     }
 
-    fn fmt_children(&self, f: &mut Formatter<'_>, prefix: &str) -> FmtResult {
-        let mut names: Vec<&String> = self.children.keys().collect();
-        names.sort_by(|a, b| compare_ignore_case(a, b));
+    fn fmt_children(&self, f: &mut Formatter<'_>, prefix: &mut String) -> FmtResult {
+        let mut children: Vec<(&String, &FileTree)> = self.children.iter().collect();
+        children.sort_by(|(a, _), (b, _)| compare_ignore_case(a, b));
 
-        for (idx, name) in names.iter().enumerate() {
-            let last = idx == names.len() - 1;
-            let child = self.children.get(*name).expect("tree child exists");
-            child.fmt_branch(f, prefix, last)?;
+        let last_index = children.len().saturating_sub(1);
+        for (idx, (_, child)) in children.iter().enumerate() {
+            child.fmt_branch(f, prefix, idx == last_index)?;
         }
         Ok(())
     }
 
-    fn fmt_branch(&self, f: &mut Formatter<'_>, prefix: &str, is_last: bool) -> FmtResult {
+    fn fmt_branch(&self, f: &mut Formatter<'_>, prefix: &mut String, is_last: bool) -> FmtResult {
         let (connector, child_prefix) = if is_last {
             ("└── ", "    ")
         } else {
@@ -280,14 +259,22 @@ impl FileTree {
             None => writeln!(f, "{prefix}{connector}{}", self.name)?,
         }
 
-        let new_prefix = format!("{prefix}{child_prefix}");
-        self.fmt_children(f, &new_prefix)
+        // Leaves print nothing below, so they need no prefix bookkeeping.
+        if self.children.is_empty() {
+            return Ok(());
+        }
+        let prefix_len = prefix.len();
+        prefix.push_str(child_prefix);
+        self.fmt_children(f, prefix)?;
+        prefix.truncate(prefix_len);
+        Ok(())
     }
 }
 
 impl Display for FileTree {
     fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
-        self.fmt_children(f, "")
+        let mut prefix = String::new();
+        self.fmt_children(f, &mut prefix)
     }
 }
 
