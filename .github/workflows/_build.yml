@@ -29,9 +29,9 @@ jobs:
             target: x86_64-pc-windows-msvc
           - os: windows-11-arm
             target: aarch64-pc-windows-msvc
-          - os: ubuntu-24.04
+          - os: ubuntu-26.04
             target: x86_64-unknown-linux-musl
-          - os: macos-15
+          - os: macos-26
             target: aarch64-apple-darwin
 
     runs-on: ${{ matrix.os }}
@@ -44,7 +44,7 @@ jobs:
           fetch-tags: true
 
       - name: Install musl-tools
-        if: matrix.os == 'ubuntu-24.04'
+        if: startsWith(matrix.os, 'ubuntu-')
         run: sudo apt-get install -y musl-tools
 
       - name: Install Rust
@@ -72,15 +72,11 @@ jobs:
           fi
 
           case "${{ matrix.os }}" in
-            windows-2025)
+            windows-*)
               cp "target/${{ matrix.target }}/release/${{ env.BIN_NAME }}.exe" "target/$STAGING.exe"
               echo "asset=target/$STAGING.exe" >> "$GITHUB_OUTPUT"
               ;;
-            windows-11-arm)
-              cp "target/${{ matrix.target }}/release/${{ env.BIN_NAME }}.exe" "target/$STAGING.exe"
-              echo "asset=target/$STAGING.exe" >> "$GITHUB_OUTPUT"
-              ;;
-            macos-15)
+            macos-*)
               cp "target/${{ matrix.target }}/release/${{ env.BIN_NAME }}" "target/$STAGING"
               chmod +x "target/$STAGING"
               echo "asset=target/$STAGING" >> "$GITHUB_OUTPUT"
