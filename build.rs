@@ -1,4 +1,6 @@
 use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn git(args: &[&str]) -> Option<String> {
@@ -35,7 +37,7 @@ fn main() {
     }
 
     let display_version = match git(&["describe", "--tags", "--exact-match", "HEAD"]) {
-        Some(_) => package_version,
+        Some(_) => package_version.clone(),
         None => match git(&["rev-parse", "--short=7", "HEAD"]) {
             Some(commit) => {
                 let dirty = git(&["status", "--porcelain", "--untracked-files=normal"])
@@ -51,4 +53,85 @@ fn main() {
     };
 
     println!("cargo:rustc-env=TORRENTUTILSR_VERSION={display_version}");
+
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && env::var_os("CARGO_FEATURE_CLI").is_some()
+    {
+        let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR is set by Cargo"));
+        embed_version_resource(&out_dir, &package_version, &display_version);
+    }
+}
+
+fn embed_version_resource(out_dir: &Path, package_version: &str, display_version: &str) {
+    let major = parse_version_part("CARGO_PKG_VERSION_MAJOR");
+    let minor = parse_version_part("CARGO_PKG_VERSION_MINOR");
+    let patch = parse_version_part("CARGO_PKG_VERSION_PATCH");
+    let description = env::var("CARGO_PKG_DESCRIPTION")
+        .unwrap_or_else(|_| "TorrentUtilsR - BitTorrent CLI Utility".to_string());
+    let license = env::var("CARGO_PKG_LICENSE").unwrap_or_else(|_| "GPL-3.0-only".to_string());
+
+    let rc_content = format!(
+        r#"#pragma code_page(65001)
+
+1 VERSIONINFO
+FILEVERSION {major},{minor},{patch},0
+PRODUCTVERSION {major},{minor},{patch},0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x00040004L
+FILETYPE 0x00000001L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "FileDescription",  "{file_description}\0"
+            VALUE "FileVersion",      "{file_version}\0"
+            VALUE "InternalName",     "TorrentUtilsR\0"
+            VALUE "LegalCopyright",   "Licensed under {license}\0"
+            VALUE "OriginalFilename", "TorrentUtilsR.exe\0"
+            VALUE "ProductName",      "TorrentUtilsR\0"
+            VALUE "ProductVersion",   "{product_version}\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
+"#,
+        file_description = escape_rc_string(&description),
+        file_version = escape_rc_string(package_version),
+        license = escape_rc_string(&license),
+        product_version = escape_rc_string(display_version),
+    );
+
+    let rc_path = out_dir.join("TorrentUtilsR.rc");
+    write_if_changed(&rc_path, &rc_content);
+
+    embed_resource::compile_for(&rc_path, ["TorrentUtilsR"], embed_resource::NONE)
+        .manifest_required()
+        .unwrap_or_else(|err| {
+            panic!("failed to compile Windows version resource for TorrentUtilsR: {err}")
+        });
+}
+
+fn parse_version_part(var: &str) -> u16 {
+    env::var(var)
+        .ok()
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(0)
+}
+
+fn escape_rc_string(value: &str) -> String {
+    value.replace('"', "\"\"")
+}
+
+fn write_if_changed(path: &Path, content: &str) {
+    if fs::read_to_string(path).ok().as_deref() == Some(content) {
+        return;
+    }
+    fs::write(path, content)
+        .unwrap_or_else(|err| panic!("failed to write {}: {err}", path.display()));
 }
