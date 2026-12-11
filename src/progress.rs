@@ -2,6 +2,9 @@
 pub trait ProgressReporter: Sync {
     fn begin(&self, total: usize);
     fn advance(&self, delta: usize);
+    fn skip(&self, delta: usize) {
+        self.advance(delta);
+    }
     fn finish(&self);
     /// Clears progress after a failure or cancellation without reporting success.
     fn abandon(&self);
@@ -26,6 +29,12 @@ impl<'a> ProgressGuard<'a> {
     pub(crate) fn advance(&self, delta: usize) {
         if let Some(reporter) = self.reporter {
             reporter.advance(delta);
+        }
+    }
+
+    pub(crate) fn skip(&self, delta: usize) {
+        if let Some(reporter) = self.reporter {
+            reporter.skip(delta);
         }
     }
 
@@ -123,5 +132,19 @@ mod tests {
 
         assert_eq!(recording.finishes.load(Ordering::SeqCst), 1);
         assert_eq!(recording.abandons.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn skip_defaults_to_advance() {
+        let recording = Recording::default();
+        {
+            let mut guard = ProgressGuard::begin(Some(&recording), 5);
+            guard.skip(2);
+            guard.advance(3);
+            guard.finish();
+        }
+
+        assert_eq!(recording.advances.load(Ordering::SeqCst), 5);
+        assert_eq!(recording.finishes.load(Ordering::SeqCst), 1);
     }
 }

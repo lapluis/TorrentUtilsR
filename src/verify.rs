@@ -221,7 +221,7 @@ fn verify_tr_files(
         }
     }
     if skipped_pieces > 0 {
-        progress.advance(skipped_pieces);
+        progress.skip(skipped_pieces);
     }
 
     let calc_piece_slices = hash_piece_file(
