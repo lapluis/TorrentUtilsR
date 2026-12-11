@@ -101,8 +101,8 @@ impl Torrent {
             return Err(invalid("missing info dict"));
         };
         let tr_info = parse_info(info_dict)?;
-        let hash = optional_string(&tr_dict, "hash")?
-            .or_else(|| raw_info_bytes.map(|bytes| sha1_hex(Sha1::new_with_prefix(bytes))))
+        let hash = raw_info_bytes
+            .map(|bytes| sha1_hex(Sha1::new_with_prefix(bytes)))
             .unwrap_or_else(|| tr_info.hash());
         Ok(Torrent {
             announce: optional_string(&tr_dict, "announce")?,
@@ -170,8 +170,6 @@ impl Torrent {
                 .expect("writing to Vec cannot fail");
         }
         write_bencode_opt_str(&mut bcode, "encoding", self.encoding())
-            .expect("writing to Vec cannot fail");
-        write_bencode_opt_str(&mut bcode, "hash", Some(self.hash()))
             .expect("writing to Vec cannot fail");
         write_bencode_string(&mut bcode, "info").expect("writing to Vec cannot fail");
         self.info

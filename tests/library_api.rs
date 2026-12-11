@@ -512,3 +512,25 @@ fn verifies_zero_byte_files_in_single_and_multi_file_torrents() {
     assert_eq!(report.failed_files[0].path, "empty.txt");
     assert!(report.failed_files[0].missing_or_size_mismatch);
 }
+
+#[test]
+fn omits_top_level_hash_and_computes_info_hash_from_info_bytes() {
+    let test_dir = TestDir::new("info_hash_only");
+    let target = test_dir.path().join("payload.bin");
+    fs::write(&target, b"abcdefghij").expect("write payload");
+
+    let torrent = Torrent::create(&target, utf8_metadata(), &create_options(4), None)
+        .expect("create torrent");
+    let encoded = torrent.to_bytes();
+    assert!(
+        !encoded
+            .windows(b"4:hash".len())
+            .any(|window| window == b"4:hash")
+    );
+
+    let fake_top_level_hash =
+        b"d4:hash40:00000000000000000000000000000000000000004:infod6:lengthi3e4:name8:test.bin12:piece lengthi16384e6:pieces20:....................ee";
+    let parsed = Torrent::from_bytes(fake_top_level_hash).expect("parse torrent with bogus hash");
+    assert_eq!(parsed.hash(), parsed.info().hash());
+    assert_ne!(parsed.hash(), "0000000000000000000000000000000000000000");
+}
