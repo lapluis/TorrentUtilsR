@@ -1,7 +1,6 @@
 use std::error;
 use std::fmt::{Display, Formatter, Result as fmtResult};
 use std::io::Error as ioError;
-use std::string::FromUtf8Error;
 
 #[derive(Debug)]
 pub enum BencodeError {
@@ -49,7 +48,6 @@ pub enum TrError {
     MissingField(&'static str),
     Bencode(BencodeError),
     ThreadPool(String),
-    Encoding(FromUtf8Error),
 }
 
 impl Display for TrError {
@@ -62,7 +60,6 @@ impl Display for TrError {
             TrError::MissingField(field) => write!(f, "Missing field: {field}"),
             TrError::Bencode(err) => write!(f, "Parse error: {err}"),
             TrError::ThreadPool(msg) => write!(f, "Thread pool error: {msg}"),
-            TrError::Encoding(err) => write!(f, "Encoding error: UTF-8 conversion error: {err}"),
         }
     }
 }
@@ -72,7 +69,6 @@ impl error::Error for TrError {
         match self {
             TrError::IO(err) => Some(err),
             TrError::Bencode(err) => Some(err),
-            TrError::Encoding(err) => Some(err),
             _ => None,
         }
     }
@@ -81,12 +77,6 @@ impl error::Error for TrError {
 impl From<ioError> for TrError {
     fn from(err: ioError) -> Self {
         TrError::IO(err)
-    }
-}
-
-impl From<FromUtf8Error> for TrError {
-    fn from(err: FromUtf8Error) -> Self {
-        TrError::Encoding(err)
     }
 }
 

@@ -22,9 +22,6 @@ pub struct CreateOptions {
     pub source: Option<String>,
 }
 
-/// Backwards-compatible name for [`CreateOptions`].
-pub type TrConfig = CreateOptions;
-
 #[derive(Clone, Debug)]
 pub struct TrInfo {
     layout: FileLayout,
@@ -126,7 +123,7 @@ impl TrInfo {
         TrInfo::from_parts(
             files,
             length,
-            Some(walked.name),
+            walked.name,
             tr_config.piece_length,
             pieces,
             tr_config.private,
@@ -141,13 +138,12 @@ impl TrInfo {
     pub fn from_parts(
         files: Option<Vec<TrFile>>,
         length: Option<usize>,
-        name: Option<String>,
+        name: String,
         piece_length: usize,
         pieces: Vec<u8>,
         private: bool,
         source: Option<String>,
     ) -> TrResult<Self> {
-        let name = name.ok_or(TrError::MissingField("name"))?;
         if !is_safe_path_segment(&name) {
             return Err(TrError::InvalidTorrent(format!(
                 "invalid torrent name: {name}"
@@ -211,8 +207,8 @@ impl TrInfo {
         }
     }
 
-    pub fn name(&self) -> Option<&str> {
-        Some(&self.name)
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
     pub fn piece_length(&self) -> usize {
@@ -229,10 +225,6 @@ impl TrInfo {
 
     pub fn source(&self) -> Option<&str> {
         self.source.as_deref()
-    }
-
-    pub fn get_name(&self) -> TrResult<String> {
-        Ok(self.name.clone())
     }
 
     /// Returns the combined length of all files, in bytes.

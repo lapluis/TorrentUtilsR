@@ -245,13 +245,11 @@ fn run_verify(inputs: &[String], args: &Args, config: &Config) -> Result<ExitCod
 
     let torrent = Torrent::read_torrent(torrent_path)
         .map_err(|e| CliError::error(format!("Error reading torrent file: {e}")))?;
-    let tr_info = torrent.get_info().ok_or_else(|| {
-        CliError::error("Error: Torrent file does not contain valid info section")
-    })?;
+    let tr_info = torrent.info();
 
     let base_path = Path::new(target_path);
     let name = base_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let tr_name = tr_info.name().unwrap_or("<unknown>");
+    let tr_name = tr_info.name();
     if name != tr_name {
         return Err(CliError::error(format!(
             "Error: Target name '{name}' does not match torrent name '{tr_name}'"

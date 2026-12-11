@@ -40,14 +40,9 @@ fn labeled_line(label: impl Into<String>, value: impl Into<String>) -> StyledLin
 pub(crate) fn torrent_info(torrent: &Torrent) -> Vec<StyledLine> {
     let mut lines: Vec<StyledLine> = vec![vec![StyledSpan::label("Torrent Info:")]];
 
-    let Some(info) = torrent.get_info() else {
-        lines.push(vec![StyledSpan::plain("  [No torrent info available]")]);
-        return lines;
-    };
+    let info = torrent.info();
 
-    if let Some(name) = info.name() {
-        lines.push(labeled_line("  Name:", format!(" {name}")));
-    }
+    lines.push(labeled_line("  Name:", format!(" {}", info.name())));
 
     if let Some(announce_list) = torrent.announce_list() {
         lines.push(vec![StyledSpan::label("  Announce List:")]);
@@ -91,9 +86,7 @@ pub(crate) fn torrent_info(torrent: &Torrent) -> Vec<StyledLine> {
     if let Some(encoding) = torrent.encoding() {
         lines.push(labeled_line("  Encoding:", format!(" {encoding}")));
     }
-    if let Some(hash) = torrent.hash() {
-        lines.push(labeled_line("  Hash:", format!(" {hash}")));
-    }
+    lines.push(labeled_line("  Hash:", format!(" {}", torrent.hash())));
 
     lines.push(labeled_line(
         "  Private:",
@@ -151,25 +144,19 @@ pub(crate) fn file_tree(torrent: &Torrent) -> String {
 }
 
 fn write_file_tree(output: &mut impl Write, torrent: &Torrent) -> fmt::Result {
-    match torrent.get_info() {
-        Some(info) => {
-            if let Some(name) = info.name() {
-                writeln!(output, "{name}")?;
-            }
-            if let Some(files) = info.files() {
-                write!(output, "{}", FileTree::build(files))?;
-            } else if let Some(length) = info.length() {
-                writeln!(
-                    output,
-                    "  [Single file, {} ({})]",
-                    length,
-                    human_size(length)
-                )?;
-            } else {
-                writeln!(output, "  [No files information available]")?;
-            }
-        }
-        None => writeln!(output, "[No torrent info available]")?,
+    let info = torrent.info();
+    writeln!(output, "{}", info.name())?;
+    if let Some(files) = info.files() {
+        write!(output, "{}", FileTree::build(files))?;
+    } else if let Some(length) = info.length() {
+        writeln!(
+            output,
+            "  [Single file, {} ({})]",
+            length,
+            human_size(length)
+        )?;
+    } else {
+        writeln!(output, "  [No files information available]")?;
     }
     Ok(())
 }

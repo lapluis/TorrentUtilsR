@@ -125,18 +125,18 @@ impl TrInfo {
             .map(|(file_index, status)| {
                 let tr_file = &tr_files[file_index];
                 let path = if tr_file.path().is_empty() {
-                    self.get_name()?
+                    self.name().to_owned()
                 } else {
                     tr_file.path().join("/")
                 };
-                Ok(FailedFile {
+                FailedFile {
                     index: file_index,
                     path,
                     length: tr_file.length(),
                     missing_or_size_mismatch: *status == FileStatus::MissingOrSizeMismatch,
-                })
+                }
             })
-            .collect::<TrResult<Vec<_>>>()?;
+            .collect();
 
         Ok(VerificationReport {
             total_pieces,

@@ -5,8 +5,8 @@ use std::io::ErrorKind;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use torrent_utils::{
-    BencodeError, CreateOptions, ProgressKind, ProgressReporter, Torrent, TrError, TrFile, TrInfo,
-    VerificationOptions, WalkMode,
+    BencodeError, CreateOptions, ProgressKind, ProgressReporter, Torrent, TorrentMetadata, TrError,
+    TrFile, TrInfo, VerificationOptions, WalkMode,
 };
 
 use common::TestDir;
@@ -21,8 +21,11 @@ fn create_options(piece_length: usize) -> CreateOptions {
     }
 }
 
-fn empty_torrent() -> Torrent {
-    Torrent::new(None, None, None, None, None, Some(String::from("UTF-8")))
+fn utf8_metadata() -> TorrentMetadata {
+    TorrentMetadata {
+        encoding: Some(String::from("UTF-8")),
+        ..Default::default()
+    }
 }
 
 #[test]
@@ -46,13 +49,13 @@ fn reads_utf8_alternatives_to_legacy_names_and_paths() {
     encoded.extend_from_slice(b"12:piece lengthi16384e6:pieces0:ee");
 
     let torrent = Torrent::from_bytes(&encoded).expect("read legacy torrent with UTF-8 aliases");
-    let info = torrent.get_info().expect("torrent has info");
-    assert_eq!(info.name(), Some("星空"));
+    let info = torrent.info();
+    assert_eq!(info.name(), "星空");
     assert_eq!(info.files().unwrap()[0].path(), &[String::from("音楽.tak")]);
     // Raw info dictionary bytes include legacy/extra keys, so the parsed info hash
     // must match the raw info slice rather than a re-encoded subset of fields.
-    assert!(torrent.hash().is_some());
-    assert_ne!(torrent.hash(), Some(info.hash().as_str()));
+    assert!(!torrent.hash().is_empty());
+    assert_ne!(torrent.hash(), info.hash());
 }
 
 #[test]
@@ -61,16 +64,13 @@ fn creates_round_trips_and_verifies_a_single_file() {
     let target = test_dir.path().join("payload.bin");
     fs::write(&target, b"abcdefghij").expect("write test payload");
 
-    let mut torrent = empty_torrent();
-    torrent
-        .create_torrent(&target, &create_options(4), None)
+    let torrent = Torrent::create(&target, utf8_metadata(), &create_options(4), None)
         .expect("create torrent metadata");
 
-    let encoded = torrent.to_bytes().expect("serialize torrent");
+    let encoded = torrent.to_bytes();
     let parsed = Torrent::from_bytes(&encoded).expect("parse serialized torrent");
     let report = parsed
-        .get_info()
-        .expect("torrent has info")
+        .info()
         .verify(&target, &VerificationOptions { n_jobs: 2 }, None)
         .expect("verify payload");
 
@@ -82,8 +82,7 @@ fn creates_round_trips_and_verifies_a_single_file() {
 
     fs::write(&target, b"abcdxfghij").expect("corrupt test payload");
     let report = parsed
-        .get_info()
-        .expect("torrent has info")
+        .info()
         .verify(&target, &VerificationOptions { n_jobs: 1 }, None)
         .expect("verify corrupted payload");
     assert!(!report.is_ok());
@@ -98,11 +97,9 @@ fn empty_file_has_a_pieces_field_and_round_trips() {
     let target = test_dir.path().join("empty.bin");
     fs::write(&target, []).expect("write empty payload");
 
-    let mut torrent = empty_torrent();
-    torrent
-        .create_torrent(&target, &create_options(16 * 1024), None)
+    let torrent = Torrent::create(&target, utf8_metadata(), &create_options(16 * 1024), None)
         .expect("create empty torrent");
-    let encoded = torrent.to_bytes().expect("serialize empty torrent");
+    let encoded = torrent.to_bytes();
 
     assert!(
         encoded
@@ -112,8 +109,7 @@ fn empty_file_has_a_pieces_field_and_round_trips() {
 
     let parsed = Torrent::from_bytes(&encoded).expect("parse empty torrent");
     let report = parsed
-        .get_info()
-        .expect("torrent has info")
+        .info()
         .verify(&target, &VerificationOptions::default(), None)
         .expect("verify empty payload");
     assert_eq!(report.total_pieces, 0);
@@ -129,11 +125,9 @@ fn verifies_multi_file_hash_and_metadata_failures() {
     fs::write(target.join("a.bin"), b"abcdefgh").expect("write first file");
     fs::write(target.join("nested").join("b.bin"), b"ijklmnop").expect("write second file");
 
-    let mut torrent = empty_torrent();
-    torrent
-        .create_torrent(&target, &create_options(4), None)
+    let torrent = Torrent::create(&target, utf8_metadata(), &create_options(4), None)
         .expect("create multi-file torrent");
-    let info = torrent.get_info().expect("torrent has info");
+    let info = torrent.info();
     let files = info.files().expect("multi-file torrent has files");
     assert_eq!(files[0].path(), ["a.bin"].map(String::from).as_slice());
     assert_eq!(
@@ -177,24 +171,14 @@ fn chunked_hashing_preserves_cross_file_piece_hashes() {
     fs::write(&single_file, &payload).expect("write equivalent single file");
 
     let options = create_options(4);
-    let mut multi_file_torrent = empty_torrent();
-    multi_file_torrent
-        .create_torrent(&directory, &options, None)
+    let multi_file_torrent = Torrent::create(&directory, utf8_metadata(), &options, None)
         .expect("create multi-file torrent");
-    let mut single_file_torrent = empty_torrent();
-    single_file_torrent
-        .create_torrent(&single_file, &options, None)
+    let single_file_torrent = Torrent::create(&single_file, utf8_metadata(), &options, None)
         .expect("create single-file torrent");
 
     assert_eq!(
-        multi_file_torrent
-            .get_info()
-            .expect("multi-file torrent has info")
-            .pieces(),
-        single_file_torrent
-            .get_info()
-            .expect("single-file torrent has info")
-            .pieces()
+        multi_file_torrent.info().pieces(),
+        single_file_torrent.info().pieces()
     );
 }
 
@@ -237,10 +221,13 @@ fn reports_progress_for_every_piece() {
     fs::write(&target, b"abcdefghij").expect("write payload");
     let progress = RecordingProgress::default();
 
-    let mut torrent = empty_torrent();
-    torrent
-        .create_torrent(&target, &create_options(4), Some(&progress))
-        .expect("create torrent");
+    let torrent = Torrent::create(
+        &target,
+        utf8_metadata(),
+        &create_options(4),
+        Some(&progress),
+    )
+    .expect("create torrent");
 
     assert_eq!(progress.total.load(Ordering::SeqCst), 3);
     assert_eq!(progress.processed.load(Ordering::SeqCst), 3);
@@ -253,8 +240,7 @@ fn reports_progress_for_every_piece() {
     fs::write(&target, b"Xbcdefghij").expect("corrupt payload");
     let verify_progress = RecordingProgress::default();
     let report = torrent
-        .get_info()
-        .expect("torrent has info")
+        .info()
         .verify(
             &target,
             &VerificationOptions { n_jobs: 2 },
@@ -276,23 +262,20 @@ fn rejects_invalid_options_and_inconsistent_piece_data() {
     let target = test_dir.path().join("payload.bin");
     fs::write(&target, b"abc").expect("write payload");
 
-    let mut torrent = empty_torrent();
-    let error = torrent
-        .create_torrent(&target, &create_options(0), None)
+    let error = Torrent::create(&target, utf8_metadata(), &create_options(0), None)
         .expect_err("zero piece length must fail");
     assert!(matches!(error, TrError::InvalidConfig(_)));
 
     let mut options = create_options(4);
     options.n_jobs = 0;
-    let error = torrent
-        .create_torrent(&target, &options, None)
-        .expect_err("zero jobs must fail");
+    let error =
+        Torrent::create(&target, utf8_metadata(), &options, None).expect_err("zero jobs must fail");
     assert!(matches!(error, TrError::InvalidConfig(_)));
 
     let error = TrInfo::from_parts(
         None,
         Some(3),
-        Some(String::from("payload.bin")),
+        String::from("payload.bin"),
         2,
         Vec::new(),
         false,
@@ -304,7 +287,7 @@ fn rejects_invalid_options_and_inconsistent_piece_data() {
     let error = TrInfo::from_parts(
         Some(vec![TrFile::new(1, vec![String::from("..")])]),
         None,
-        Some(String::from("payload")),
+        String::from("payload"),
         1,
         vec![0; 20],
         false,
@@ -316,7 +299,7 @@ fn rejects_invalid_options_and_inconsistent_piece_data() {
     let error = TrInfo::from_parts(
         Some(Vec::new()),
         Some(0),
-        Some(String::from("payload")),
+        String::from("payload"),
         1,
         Vec::new(),
         false,
@@ -328,7 +311,7 @@ fn rejects_invalid_options_and_inconsistent_piece_data() {
     let error = TrInfo::from_parts(
         Some(Vec::new()),
         None,
-        Some(String::from("payload")),
+        String::from("payload"),
         1,
         Vec::new(),
         false,
@@ -341,14 +324,14 @@ fn rejects_invalid_options_and_inconsistent_piece_data() {
         "{error}"
     );
 
-    let error = TrInfo::from_parts(None, Some(0), None, 1, Vec::new(), false, None)
-        .expect_err("name must be present");
-    assert!(matches!(error, TrError::MissingField(_)));
+    let error = TrInfo::from_parts(None, Some(0), String::new(), 1, Vec::new(), false, None)
+        .expect_err("empty name must fail");
+    assert!(matches!(error, TrError::InvalidTorrent(_)));
 
     let error = TrInfo::from_parts(
         None,
         Some(0),
-        Some(String::from("payload")),
+        String::from("payload"),
         0,
         Vec::new(),
         false,
@@ -360,7 +343,7 @@ fn rejects_invalid_options_and_inconsistent_piece_data() {
     let error = TrInfo::from_parts(
         None,
         Some(0),
-        Some(String::from("payload")),
+        String::from("payload"),
         1,
         vec![0; 19],
         false,
@@ -431,9 +414,7 @@ fn file_writes_respect_overwrite_policy() {
     let target = test_dir.path().join("payload.bin");
     let torrent_path = test_dir.path().join("payload.torrent");
     fs::write(&target, b"abc").expect("write payload");
-    let mut torrent = empty_torrent();
-    torrent
-        .create_torrent(&target, &create_options(4), None)
+    let torrent = Torrent::create(&target, utf8_metadata(), &create_options(4), None)
         .expect("create torrent");
 
     torrent
@@ -459,11 +440,14 @@ fn verifies_zero_byte_files_in_single_and_multi_file_torrents() {
     // Single-file 0-byte torrent
     let empty_single = test_dir.path().join("empty.bin");
     fs::write(&empty_single, []).expect("write empty file");
-    let mut single_torrent = empty_torrent();
-    single_torrent
-        .create_torrent(&empty_single, &create_options(16 * 1024), None)
-        .expect("create single empty torrent");
-    let single_info = single_torrent.get_info().expect("single info");
+    let single_torrent = Torrent::create(
+        &empty_single,
+        utf8_metadata(),
+        &create_options(16 * 1024),
+        None,
+    )
+    .expect("create single empty torrent");
+    let single_info = single_torrent.info();
 
     // Modified to non-empty should fail
     fs::write(&empty_single, b"not empty").expect("make empty file non-empty");
@@ -498,11 +482,9 @@ fn verifies_zero_byte_files_in_single_and_multi_file_torrents() {
     fs::write(multi_dir.join("data.bin"), b"abcdefgh").expect("write data file");
     fs::write(multi_dir.join("empty.txt"), []).expect("write empty file");
 
-    let mut multi_torrent = empty_torrent();
-    multi_torrent
-        .create_torrent(&multi_dir, &create_options(4), None)
+    let multi_torrent = Torrent::create(&multi_dir, utf8_metadata(), &create_options(4), None)
         .expect("create multi torrent");
-    let multi_info = multi_torrent.get_info().expect("multi info");
+    let multi_info = multi_torrent.info();
     assert!(
         multi_info
             .verify(&multi_dir, &VerificationOptions::default(), None)

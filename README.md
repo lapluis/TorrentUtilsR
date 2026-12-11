@@ -228,7 +228,7 @@ The project also exposes a `torrent_utils` library target. The library handles t
 parsing, serialization, and verification, while terminal interaction remains in the CLI.
 
 ```rust
-use torrent_utils::{CreateOptions, Torrent, WalkMode};
+use torrent_utils::{CreateOptions, Torrent, TorrentMetadata, WalkMode};
 
 let options = CreateOptions {
     piece_length: 1 << 20,
@@ -238,8 +238,11 @@ let options = CreateOptions {
     source: None,
 };
 
-let mut torrent = Torrent::new(None, None, None, None, None, Some("UTF-8".into()));
-torrent.create_torrent("path/to/data", &options, None)?;
+let metadata = TorrentMetadata {
+    encoding: Some("UTF-8".into()),
+    ..Default::default()
+};
+let torrent = Torrent::create("path/to/data", metadata, &options, None)?;
 torrent.write_to_file("data.torrent", false)?;
 # Ok::<(), torrent_utils::TrError>(())
 ```

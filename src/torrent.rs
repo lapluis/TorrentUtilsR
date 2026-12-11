@@ -9,7 +9,7 @@ use crate::codec::{
     Value, decode_with_info_slice, write_bencode_kv_int, write_bencode_opt_str,
     write_bencode_string, write_bencode_string_list,
 };
-use crate::error::{TrError, TrResult};
+use crate::error::{BencodeError, TrError, TrResult};
 use crate::hash::sha1_hex;
 use crate::progress::ProgressReporter;
 use crate::tr_file::TrFile;
@@ -34,61 +34,40 @@ pub struct Torrent {
     created_by: Option<String>,
     creation_date: Option<i64>,
     encoding: Option<String>,
-    hash: Option<String>,
-    info: Option<TrInfo>,
+    hash: String,
+    info: TrInfo,
 }
 
 impl Torrent {
-    pub fn new(
-        announce: Option<String>,
-        announce_list: Option<Vec<Vec<String>>>,
-        comment: Option<String>,
-        created_by: Option<String>,
-        creation_date: Option<i64>,
-        encoding: Option<String>,
-    ) -> Self {
-        Torrent {
-            announce,
-            announce_list,
-            comment,
-            created_by,
-            creation_date,
-            encoding,
-            hash: None,
-            info: None,
+    /// Constructs a torrent from metadata and validated info, computing its info hash.
+    pub fn from_metadata(metadata: TorrentMetadata, info: TrInfo) -> Self {
+        let hash = info.hash();
+        Self {
+            announce: metadata.announce,
+            announce_list: metadata.announce_list,
+            comment: metadata.comment,
+            created_by: metadata.created_by,
+            creation_date: metadata.creation_date,
+            encoding: metadata.encoding,
+            hash,
+            info,
         }
     }
 
-    /// Constructs a torrent from metadata and validated info, computing its info hash.
-    pub fn from_metadata(metadata: TorrentMetadata, info: TrInfo) -> Self {
-        let mut torrent = Self::new(
-            metadata.announce,
-            metadata.announce_list,
-            metadata.comment,
-            metadata.created_by,
-            metadata.creation_date,
-            metadata.encoding,
-        );
-        torrent.hash = Some(info.hash());
-        torrent.info = Some(info);
-        torrent
-    }
-
-    pub fn create_torrent(
-        &mut self,
+    /// Creates a torrent directly from a file or directory on disk.
+    pub fn create(
         target_path: impl AsRef<Path>,
+        metadata: TorrentMetadata,
         tr_config: &CreateOptions,
         progress: Option<&dyn ProgressReporter>,
-    ) -> TrResult<()> {
+    ) -> TrResult<Self> {
         let info = TrInfo::new(target_path, tr_config, progress)?;
-        self.hash = Some(info.hash());
-        self.info = Some(info);
-        Ok(())
+        Ok(Self::from_metadata(metadata, info))
     }
 
     pub fn write_to_file(&self, torrent_path: impl AsRef<Path>, force: bool) -> TrResult<()> {
         let torrent_path = torrent_path.as_ref();
-        let bytes = self.to_bytes()?;
+        let bytes = self.to_bytes();
         let mut file = if force {
             File::create(torrent_path)?
         } else {
@@ -122,6 +101,9 @@ impl Torrent {
             return Err(invalid("missing info dict"));
         };
         let tr_info = parse_info(info_dict)?;
+        let hash = optional_string(&tr_dict, "hash")?
+            .or_else(|| raw_info_bytes.map(|bytes| sha1_hex(Sha1::new_with_prefix(bytes))))
+            .unwrap_or_else(|| tr_info.hash());
         Ok(Torrent {
             announce: optional_string(&tr_dict, "announce")?,
             announce_list: parse_announce_list(&tr_dict)?,
@@ -129,14 +111,13 @@ impl Torrent {
             created_by: optional_string(&tr_dict, "created by")?,
             creation_date: optional_i64(&tr_dict, "creation date"),
             encoding: optional_string(&tr_dict, "encoding")?,
-            hash: optional_string(&tr_dict, "hash")?
-                .or_else(|| raw_info_bytes.map(|bytes| sha1_hex(Sha1::new_with_prefix(bytes)))),
-            info: Some(tr_info),
+            hash,
+            info: tr_info,
         })
     }
 
-    pub fn get_info(&self) -> Option<&TrInfo> {
-        self.info.as_ref()
+    pub fn info(&self) -> &TrInfo {
+        &self.info
     }
 
     pub fn announce(&self) -> Option<&str> {
@@ -163,42 +144,47 @@ impl Torrent {
         self.encoding.as_deref()
     }
 
-    pub fn hash(&self) -> Option<&str> {
-        self.hash.as_deref()
+    pub fn hash(&self) -> &str {
+        &self.hash
     }
 
-    pub fn to_bytes(&self) -> TrResult<Vec<u8>> {
-        let Some(info) = &self.info else {
-            return Err(TrError::MissingField("info"));
-        };
-        let mut bcode = Vec::with_capacity(info.pieces().len().saturating_add(256));
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut bcode = Vec::with_capacity(self.info.pieces().len().saturating_add(256));
         bcode.push(b'd');
-        write_bencode_opt_str(&mut bcode, "announce", self.announce())?;
+        write_bencode_opt_str(&mut bcode, "announce", self.announce())
+            .expect("writing to Vec cannot fail");
         if let Some(announce_list) = &self.announce_list {
-            write_bencode_string(&mut bcode, "announce-list")?;
+            write_bencode_string(&mut bcode, "announce-list").expect("writing to Vec cannot fail");
             bcode.push(b'l');
             for tier in announce_list {
-                write_bencode_string_list(&mut bcode, tier)?;
+                write_bencode_string_list(&mut bcode, tier).expect("writing to Vec cannot fail");
             }
             bcode.push(b'e');
         }
-        write_bencode_opt_str(&mut bcode, "comment", self.comment())?;
-        write_bencode_opt_str(&mut bcode, "created by", self.created_by())?;
+        write_bencode_opt_str(&mut bcode, "comment", self.comment())
+            .expect("writing to Vec cannot fail");
+        write_bencode_opt_str(&mut bcode, "created by", self.created_by())
+            .expect("writing to Vec cannot fail");
         if let Some(creation_date) = self.creation_date {
-            write_bencode_kv_int(&mut bcode, "creation date", creation_date)?;
+            write_bencode_kv_int(&mut bcode, "creation date", creation_date)
+                .expect("writing to Vec cannot fail");
         }
-        write_bencode_opt_str(&mut bcode, "encoding", self.encoding())?;
-        write_bencode_opt_str(&mut bcode, "hash", self.hash())?;
-        write_bencode_string(&mut bcode, "info")?;
-        info.write_bencode(&mut bcode)?;
+        write_bencode_opt_str(&mut bcode, "encoding", self.encoding())
+            .expect("writing to Vec cannot fail");
+        write_bencode_opt_str(&mut bcode, "hash", Some(self.hash()))
+            .expect("writing to Vec cannot fail");
+        write_bencode_string(&mut bcode, "info").expect("writing to Vec cannot fail");
+        self.info
+            .write_bencode(&mut bcode)
+            .expect("writing to Vec cannot fail");
         bcode.push(b'e');
-        Ok(bcode)
+        bcode
     }
 }
 
-fn optional_string(dict: &HashMap<&str, Value<'_>>, key: &str) -> TrResult<Option<String>> {
+fn optional_string(dict: &HashMap<&str, Value<'_>>, key: &'static str) -> TrResult<Option<String>> {
     match dict.get(key) {
-        Some(Value::Bytes(bytes)) => Ok(Some(decode_string(bytes)?)),
+        Some(Value::Bytes(bytes)) => Ok(Some(decode_string(bytes, key)?)),
         _ => Ok(None),
     }
 }
@@ -222,12 +208,10 @@ fn invalid(message: &str) -> TrError {
     TrError::InvalidTorrent(message.to_owned())
 }
 
-fn decode_string(bytes: &[u8]) -> TrResult<String> {
-    // Preserve the public Encoding(FromUtf8Error) variant on invalid input.
-    match std::str::from_utf8(bytes) {
-        Ok(value) => Ok(value.to_owned()),
-        Err(_) => Ok(String::from_utf8(bytes.to_vec())?),
-    }
+fn decode_string(bytes: &[u8], context: &'static str) -> TrResult<String> {
+    std::str::from_utf8(bytes)
+        .map(str::to_owned)
+        .map_err(|_| BencodeError::InvalidUtf8(context).into())
 }
 
 fn parse_info(info_dict: &HashMap<&str, Value<'_>>) -> TrResult<TrInfo> {
@@ -240,7 +224,8 @@ fn parse_info(info_dict: &HashMap<&str, Value<'_>>) -> TrResult<TrInfo> {
         } else {
             "name"
         },
-    )?;
+    )?
+    .ok_or(TrError::MissingField("name"))?;
     let piece_length =
         optional_int(info_dict, "piece length").ok_or_else(|| invalid("piece length missing"))?;
     let Some(Value::Bytes(pieces)) = info_dict.get("pieces") else {
@@ -281,18 +266,22 @@ fn parse_file_entry(file: &Value<'_>) -> TrResult<TrFile> {
     };
     Ok(TrFile::new(
         length,
-        parse_string_list(parts, "file path component is not a string")?,
+        parse_string_list(parts, "file path", "file path component is not a string")?,
     ))
 }
 
-fn parse_string_list(values: &[Value<'_>], error: &str) -> TrResult<Vec<String>> {
+fn parse_string_list(
+    values: &[Value<'_>],
+    context: &'static str,
+    error: &str,
+) -> TrResult<Vec<String>> {
     values
         .iter()
         .map(|value| {
             let Value::Bytes(bytes) = value else {
                 return Err(invalid(error));
             };
-            decode_string(bytes)
+            decode_string(bytes, context)
         })
         .collect()
 }
@@ -307,7 +296,7 @@ fn parse_announce_list(dict: &HashMap<&str, Value<'_>>) -> TrResult<Option<Vec<V
             let Value::List(urls) = tier else {
                 return Err(invalid("Announce tier is not a list"));
             };
-            parse_string_list(urls, "Announce URL is not a string")
+            parse_string_list(urls, "announce-list", "Announce URL is not a string")
         })
         .collect::<TrResult<Vec<_>>>()
         .map(Some)
