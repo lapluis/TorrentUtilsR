@@ -7,7 +7,7 @@ use sha1::{Digest, Sha1};
 
 use crate::error::{TrError, TrResult};
 use crate::piece::{FileHashInfo, PieceLayout, calc_piece_layout};
-use crate::progress::{ProgressGuard, ProgressReporter};
+use crate::progress::{ProgressGuard, ProgressKind, ProgressReporter};
 use crate::tr_file::TrFile;
 
 pub(crate) const SHA1_HASH_SIZE: usize = 20;
@@ -36,6 +36,7 @@ pub(crate) fn hash_tr_files(
         &piece_file_info,
         &f_path_list,
         None,
+        None,
         &progress,
         n_jobs,
     )?;
@@ -52,6 +53,7 @@ pub(crate) fn hash_piece_file(
     piece_file_info: &PieceLayout,
     f_path_list: &[PathBuf],
     selected: Option<&[usize]>,
+    expected_hashes: Option<&[[u8; SHA1_HASH_SIZE]]>,
     progress: &ProgressGuard<'_>,
     n_jobs: usize,
 ) -> TrResult<Vec<[u8; SHA1_HASH_SIZE]>> {
@@ -61,14 +63,20 @@ pub(crate) fn hash_piece_file(
         return Ok(Vec::new());
     }
     let n_jobs = n_jobs.min(piece_count);
-    let piece_at = |index| piece_file_info.piece(selected.map_or(index, |indices| indices[index]));
+    let piece_entry = |index| {
+        let piece_index = selected.map_or(index, |indices| indices[index]);
+        (
+            piece_file_info.piece(piece_index),
+            expected_hashes.map(|hashes| &hashes[piece_index]),
+        )
+    };
     let buf_size = piece_length.clamp(1, MAX_READ_BUFFER_SIZE);
 
     if n_jobs == 1 || piece_count <= 1 {
         let mut reader = SequentialFileReader::new();
         let mut buf = vec![0u8; buf_size];
         return hash_piece_chunk(
-            (0..piece_count).map(piece_at),
+            (0..piece_count).map(piece_entry),
             f_path_list,
             &mut reader,
             &mut buf,
@@ -99,7 +107,7 @@ pub(crate) fn hash_piece_file(
                     let start = chunk_index * chunk_size;
                     let end = start + (piece_count - start).min(chunk_size);
                     hash_piece_chunk(
-                        (start..end).map(piece_at),
+                        (start..end).map(piece_entry),
                         f_path_list,
                         reader,
                         buf,
@@ -113,7 +121,7 @@ pub(crate) fn hash_piece_file(
 }
 
 fn hash_piece_chunk<'a>(
-    piece_chunk: impl ExactSizeIterator<Item = &'a [FileHashInfo]>,
+    piece_chunk: impl ExactSizeIterator<Item = (&'a [FileHashInfo], Option<&'a [u8; SHA1_HASH_SIZE]>)>,
     f_path_list: &[PathBuf],
     reader: &mut SequentialFileReader,
     buf: &mut [u8],
@@ -122,7 +130,7 @@ fn hash_piece_chunk<'a>(
     let mut hashes = Vec::with_capacity(piece_chunk.len());
     let mut batcher = ProgressBatcher::new(progress);
 
-    for piece in piece_chunk {
+    for (piece, expected_hash) in piece_chunk {
         let mut hasher = Sha1::new();
         let mut piece_bytes = 0usize;
         for file_hash_info in piece {
@@ -143,9 +151,14 @@ fn hash_piece_chunk<'a>(
         let calc_hash = hasher.finalize();
         let mut hash = [0u8; SHA1_HASH_SIZE];
         hash.copy_from_slice(&calc_hash);
+        let kind = if expected_hash.is_some_and(|expected| &hash != expected) {
+            ProgressKind::Failed
+        } else {
+            ProgressKind::Processed
+        };
         hashes.push(hash);
 
-        batcher.record(1, piece_bytes);
+        batcher.record(1, piece_bytes, kind);
     }
     batcher.flush();
 
@@ -154,7 +167,8 @@ fn hash_piece_chunk<'a>(
 
 struct ProgressBatcher<'a> {
     progress: &'a ProgressGuard<'a>,
-    pending_pieces: usize,
+    pending_processed: usize,
+    pending_failed: usize,
     pending_bytes: usize,
 }
 
@@ -162,15 +176,19 @@ impl<'a> ProgressBatcher<'a> {
     const fn new(progress: &'a ProgressGuard<'a>) -> Self {
         Self {
             progress,
-            pending_pieces: 0,
+            pending_processed: 0,
+            pending_failed: 0,
             pending_bytes: 0,
         }
     }
 
-    fn record(&mut self, pieces: usize, bytes: usize) {
-        self.pending_pieces += pieces;
+    fn record(&mut self, pieces: usize, bytes: usize, kind: ProgressKind) {
+        match kind {
+            ProgressKind::Failed => self.pending_failed += pieces,
+            ProgressKind::Processed | ProgressKind::Skipped => self.pending_processed += pieces,
+        }
         self.pending_bytes += bytes;
-        if self.pending_pieces >= PROGRESS_BATCH_PIECES
+        if self.pending_processed + self.pending_failed >= PROGRESS_BATCH_PIECES
             || self.pending_bytes >= PROGRESS_BATCH_BYTES
         {
             self.flush();
@@ -178,11 +196,17 @@ impl<'a> ProgressBatcher<'a> {
     }
 
     fn flush(&mut self) {
-        if self.pending_pieces > 0 {
-            self.progress.advance(self.pending_pieces);
-            self.pending_pieces = 0;
-            self.pending_bytes = 0;
+        if self.pending_processed > 0 {
+            self.progress
+                .advance(self.pending_processed, ProgressKind::Processed);
+            self.pending_processed = 0;
         }
+        if self.pending_failed > 0 {
+            self.progress
+                .advance(self.pending_failed, ProgressKind::Failed);
+            self.pending_failed = 0;
+        }
+        self.pending_bytes = 0;
     }
 }
 

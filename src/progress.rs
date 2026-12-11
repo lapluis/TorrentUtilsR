@@ -1,10 +1,18 @@
+/// Categorizes a batch of completed pieces for progress reporting.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProgressKind {
+    /// Pieces read and hashed without a verification mismatch.
+    Processed,
+    /// Pieces whose computed hash did not match the expected torrent hash.
+    Failed,
+    /// Pieces skipped because a referenced file was missing or had the wrong size.
+    Skipped,
+}
+
 /// Receives piece-processing progress without coupling the core library to a UI.
 pub trait ProgressReporter: Sync {
     fn begin(&self, total: usize);
-    fn advance(&self, delta: usize);
-    fn skip(&self, delta: usize) {
-        self.advance(delta);
-    }
+    fn advance(&self, delta: usize, kind: ProgressKind);
     fn finish(&self);
     /// Clears progress after a failure or cancellation without reporting success.
     fn abandon(&self);
@@ -26,15 +34,9 @@ impl<'a> ProgressGuard<'a> {
         }
     }
 
-    pub(crate) fn advance(&self, delta: usize) {
+    pub(crate) fn advance(&self, delta: usize, kind: ProgressKind) {
         if let Some(reporter) = self.reporter {
-            reporter.advance(delta);
-        }
-    }
-
-    pub(crate) fn skip(&self, delta: usize) {
-        if let Some(reporter) = self.reporter {
-            reporter.skip(delta);
+            reporter.advance(delta, kind);
         }
     }
 
@@ -69,7 +71,9 @@ mod tests {
     #[derive(Default)]
     struct Recording {
         begins: AtomicUsize,
-        advances: AtomicUsize,
+        processed: AtomicUsize,
+        failed: AtomicUsize,
+        skipped: AtomicUsize,
         finishes: AtomicUsize,
         abandons: AtomicUsize,
     }
@@ -79,8 +83,12 @@ mod tests {
             self.begins.fetch_add(1, Ordering::SeqCst);
         }
 
-        fn advance(&self, delta: usize) {
-            self.advances.fetch_add(delta, Ordering::SeqCst);
+        fn advance(&self, delta: usize, kind: ProgressKind) {
+            match kind {
+                ProgressKind::Processed => self.processed.fetch_add(delta, Ordering::SeqCst),
+                ProgressKind::Failed => self.failed.fetch_add(delta, Ordering::SeqCst),
+                ProgressKind::Skipped => self.skipped.fetch_add(delta, Ordering::SeqCst),
+            };
         }
 
         fn finish(&self) {
@@ -96,13 +104,17 @@ mod tests {
     fn guard_finishes_on_success() {
         let recording = Recording::default();
         {
-            let mut guard = ProgressGuard::begin(Some(&recording), 3);
-            guard.advance(2);
+            let mut guard = ProgressGuard::begin(Some(&recording), 5);
+            guard.advance(2, ProgressKind::Processed);
+            guard.advance(1, ProgressKind::Failed);
+            guard.advance(2, ProgressKind::Skipped);
             guard.finish();
         }
 
         assert_eq!(recording.begins.load(Ordering::SeqCst), 1);
-        assert_eq!(recording.advances.load(Ordering::SeqCst), 2);
+        assert_eq!(recording.processed.load(Ordering::SeqCst), 2);
+        assert_eq!(recording.failed.load(Ordering::SeqCst), 1);
+        assert_eq!(recording.skipped.load(Ordering::SeqCst), 2);
         assert_eq!(recording.finishes.load(Ordering::SeqCst), 1);
         assert_eq!(recording.abandons.load(Ordering::SeqCst), 0);
     }
@@ -112,11 +124,11 @@ mod tests {
         let recording = Recording::default();
         {
             let guard = ProgressGuard::begin(Some(&recording), 3);
-            guard.advance(1);
+            guard.advance(1, ProgressKind::Processed);
         }
 
         assert_eq!(recording.begins.load(Ordering::SeqCst), 1);
-        assert_eq!(recording.advances.load(Ordering::SeqCst), 1);
+        assert_eq!(recording.processed.load(Ordering::SeqCst), 1);
         assert_eq!(recording.finishes.load(Ordering::SeqCst), 0);
         assert_eq!(recording.abandons.load(Ordering::SeqCst), 1);
     }
@@ -132,19 +144,5 @@ mod tests {
 
         assert_eq!(recording.finishes.load(Ordering::SeqCst), 1);
         assert_eq!(recording.abandons.load(Ordering::SeqCst), 0);
-    }
-
-    #[test]
-    fn skip_defaults_to_advance() {
-        let recording = Recording::default();
-        {
-            let mut guard = ProgressGuard::begin(Some(&recording), 5);
-            guard.skip(2);
-            guard.advance(3);
-            guard.finish();
-        }
-
-        assert_eq!(recording.advances.load(Ordering::SeqCst), 5);
-        assert_eq!(recording.finishes.load(Ordering::SeqCst), 1);
     }
 }

@@ -5,10 +5,11 @@ use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use anstyle_progress::{TermProgress, supports_term_progress};
 use indicatif::{ProgressBar, ProgressState, ProgressStyle};
-use torrent_utils::ProgressReporter;
+use torrent_utils::{ProgressKind, ProgressReporter};
 
 const COLOR_RESET: &str = "\x1b[0m";
 const COLOR_SUCCESS: &str = "\x1b[92m";
+const COLOR_PROGRESS_RED: &str = "\x1b[31m";
 const COLOR_PROGRESS_GREEN: &str = "\x1b[32m";
 const COLOR_PROGRESS_YELLOW: &str = "\x1b[33m";
 const COLOR_PROGRESS_BLUE: &str = "\x1b[34m";
@@ -258,37 +259,58 @@ fn write_repeated(w: &mut dyn fmt::Write, ch: char, count: usize) -> fmt::Result
     Ok(())
 }
 
-fn write_segmented_bar(
-    w: &mut dyn fmt::Write,
+#[derive(Clone, Copy)]
+struct SegmentedBarState {
     pos: u64,
     skipped: u64,
+    failed: u64,
     len: u64,
+    finished: bool,
+}
+
+fn write_segmented_bar(
+    w: &mut dyn fmt::Write,
+    bar: SegmentedBarState,
     width: usize,
     color: bool,
-    finished: bool,
 ) -> fmt::Result {
-    let (skipped_chars, checked_chars, remaining_chars) = if len == 0 {
-        if finished {
-            (0, width, 0)
+    let (skipped_chars, failed_chars, checked_chars, remaining_chars) = if bar.len == 0 {
+        if bar.finished {
+            (0, 0, width, 0)
         } else {
-            (0, 0, width)
+            (0, 0, 0, width)
         }
     } else {
-        let pos = pos.min(len);
-        let skipped = skipped.min(pos);
-        let skipped_chars = if skipped == 0 {
+        let pos = bar.pos.min(bar.len);
+        let skipped = bar.skipped.min(pos);
+        let failed = bar.failed.min(pos - skipped);
+        let mut skipped_chars = if skipped == 0 {
             0
-        } else if skipped == len {
-            width
         } else {
-            ((u128::from(skipped) * width as u128) / u128::from(len)).max(1) as usize
+            ((u128::from(skipped) * width as u128) / u128::from(bar.len))
+                .max(1)
+                .min(width as u128) as usize
         };
-        let filled = ((u128::from(pos) * width as u128) / u128::from(len))
-            .max(skipped_chars as u128)
+        let mut failed_chars = if failed == 0 {
+            0
+        } else {
+            ((u128::from(failed) * width as u128) / u128::from(bar.len))
+                .max(1)
+                .min(width as u128) as usize
+        };
+        if skipped_chars + failed_chars > width {
+            if skipped_chars >= failed_chars {
+                skipped_chars = width - failed_chars;
+            } else {
+                failed_chars = width - skipped_chars;
+            }
+        }
+        let filled = ((u128::from(pos) * width as u128) / u128::from(bar.len))
+            .max((skipped_chars + failed_chars) as u128)
             .min(width as u128) as usize;
-        let checked_chars = filled - skipped_chars;
+        let checked_chars = filled - skipped_chars - failed_chars;
         let remaining_chars = width - filled;
-        (skipped_chars, checked_chars, remaining_chars)
+        (skipped_chars, failed_chars, checked_chars, remaining_chars)
     };
 
     if skipped_chars > 0 {
@@ -296,6 +318,16 @@ fn write_segmented_bar(
             w.write_str(COLOR_PROGRESS_YELLOW)?;
         }
         write_repeated(w, '#', skipped_chars)?;
+        if color {
+            w.write_str(COLOR_RESET)?;
+        }
+    }
+
+    if failed_chars > 0 {
+        if color {
+            w.write_str(COLOR_PROGRESS_RED)?;
+        }
+        write_repeated(w, '#', failed_chars)?;
         if color {
             w.write_str(COLOR_RESET)?;
         }
@@ -332,6 +364,7 @@ fn write_segmented_bar(
 pub(crate) struct CliProgress {
     bar: RwLock<Option<ProgressBar>>,
     skipped: Arc<AtomicUsize>,
+    failed: Arc<AtomicUsize>,
     terminal_enabled: AtomicBool,
     last_percent: AtomicU8,
 }
@@ -341,6 +374,7 @@ impl CliProgress {
         Self {
             bar: RwLock::new(None),
             skipped: Arc::new(AtomicUsize::new(0)),
+            failed: Arc::new(AtomicUsize::new(0)),
             terminal_enabled: AtomicBool::new(false),
             last_percent: AtomicU8::new(NO_PERCENT),
         }
@@ -370,6 +404,7 @@ impl CliProgress {
             bar.finish_and_clear();
         }
         self.skipped.store(0, Ordering::Release);
+        self.failed.store(0, Ordering::Release);
         self.clear_terminal();
     }
 }
@@ -377,7 +412,9 @@ impl CliProgress {
 impl ProgressReporter for CliProgress {
     fn begin(&self, total: usize) {
         self.skipped.store(0, Ordering::Release);
+        self.failed.store(0, Ordering::Release);
         let skipped = Arc::clone(&self.skipped);
+        let failed = Arc::clone(&self.failed);
         let is_tty = stderr().is_terminal();
 
         let pb = ProgressBar::new(total as u64);
@@ -391,12 +428,15 @@ impl ProgressReporter for CliProgress {
                 move |state: &ProgressState, w: &mut dyn fmt::Write| {
                     let _ = write_segmented_bar(
                         w,
-                        state.pos(),
-                        skipped.load(Ordering::Acquire) as u64,
-                        state.len().unwrap_or_default(),
+                        SegmentedBarState {
+                            pos: state.pos(),
+                            skipped: skipped.load(Ordering::Acquire) as u64,
+                            failed: failed.load(Ordering::Acquire) as u64,
+                            len: state.len().unwrap_or_default(),
+                            finished: false,
+                        },
                         PROGRESS_BAR_WIDTH,
                         is_tty,
-                        false,
                     );
                 },
             ),
@@ -412,7 +452,17 @@ impl ProgressReporter for CliProgress {
         }
     }
 
-    fn advance(&self, delta: usize) {
+    fn advance(&self, delta: usize, kind: ProgressKind) {
+        match kind {
+            ProgressKind::Skipped => {
+                self.skipped.fetch_add(delta, Ordering::AcqRel);
+            }
+            ProgressKind::Failed => {
+                self.failed.fetch_add(delta, Ordering::AcqRel);
+            }
+            ProgressKind::Processed => {}
+        }
+
         let percent = {
             let bar = self.bar_read();
             let Some(pb) = bar.as_ref() else {
@@ -445,35 +495,36 @@ impl ProgressReporter for CliProgress {
         }
     }
 
-    fn skip(&self, delta: usize) {
-        self.skipped.fetch_add(delta, Ordering::AcqRel);
-        self.advance(delta);
-    }
-
     fn finish(&self) {
         let skipped = self.skipped.swap(0, Ordering::AcqRel) as u64;
+        let failed = self.failed.swap(0, Ordering::AcqRel) as u64;
         if let Some(pb) = self.take_bar() {
             let elapsed = pb.elapsed();
             let pieces_count = pb.length().unwrap_or_default();
             pb.finish_and_clear();
             if stderr().is_terminal() {
-                let mut bar = String::with_capacity(PROGRESS_BAR_WIDTH + 32);
+                let mut bar = String::with_capacity(PROGRESS_BAR_WIDTH + 48);
                 let _ = write_segmented_bar(
                     &mut bar,
-                    pieces_count,
-                    skipped,
-                    pieces_count,
+                    SegmentedBarState {
+                        pos: pieces_count,
+                        skipped,
+                        failed,
+                        len: pieces_count,
+                        finished: true,
+                    },
                     PROGRESS_BAR_WIDTH,
                     true,
-                    true,
                 );
-                let check_color = if skipped > 0 {
-                    COLOR_PROGRESS_YELLOW
+                let (icon_color, icon) = if failed > 0 {
+                    (COLOR_PROGRESS_RED, '✗')
+                } else if skipped > 0 {
+                    (COLOR_PROGRESS_YELLOW, '✗')
                 } else {
-                    COLOR_PROGRESS_GREEN
+                    (COLOR_PROGRESS_GREEN, '✓')
                 };
                 eprintln!(
-                    "{check_color}✓{COLOR_RESET} [{bar}] [{pieces_count}/{pieces_count}] pieces (100%, eta: 0s)"
+                    "{icon_color}{icon}{COLOR_RESET} [{bar}] [{pieces_count}/{pieces_count}] pieces (100%, eta: 0s)"
                 );
             }
             eprintln!("Processed {pieces_count} pieces in {elapsed:.2?}");
@@ -537,33 +588,56 @@ mod tests {
     }
 
     #[test]
-    fn segmented_bar_colors_skipped_checked_and_remaining_segments() {
-        let render = |pos, skipped, len, width, color, finished| {
+    fn segmented_bar_colors_skipped_failed_checked_and_remaining_segments() {
+        let render = |pos, skipped, failed, len, width, color, finished| {
             let mut out = String::new();
-            write_segmented_bar(&mut out, pos, skipped, len, width, color, finished)
-                .expect("write segmented bar");
+            write_segmented_bar(
+                &mut out,
+                SegmentedBarState {
+                    pos,
+                    skipped,
+                    failed,
+                    len,
+                    finished,
+                },
+                width,
+                color,
+            )
+            .expect("write segmented bar");
             out
         };
 
-        // 25% skipped (2 yellow #), 50% checked (3 cyan # + 1 cyan >), 25% remaining (2 blue -)
+        // 2 yellow skipped + 1 red failed + 3 cyan checked (##>) + 2 blue remaining (--)
         assert_eq!(
-            render(6, 2, 8, 8, true, false),
-            "\x1b[33m##\x1b[0m\x1b[36m###>\x1b[0m\x1b[34m--\x1b[0m"
+            render(6, 2, 1, 8, 8, true, false),
+            "\x1b[33m##\x1b[0m\x1b[31m#\x1b[0m\x1b[36m##>\x1b[0m\x1b[34m--\x1b[0m"
         );
 
-        // Tiny non-zero skipped (1 of 1000) still shows at least 1 yellow cell.
+        // Tiny non-zero skipped and failed (1 of 1000 each) both remain visible.
         assert_eq!(
-            render(1, 1, 1000, 8, true, false),
-            "\x1b[33m#\x1b[0m\x1b[34m-------\x1b[0m"
+            render(2, 1, 1, 1000, 8, true, false),
+            "\x1b[33m#\x1b[0m\x1b[31m#\x1b[0m\x1b[34m------\x1b[0m"
         );
 
         // All skipped at completion renders fully yellow.
-        assert_eq!(render(10, 10, 10, 8, true, true), "\x1b[33m########\x1b[0m");
+        assert_eq!(
+            render(10, 10, 0, 10, 8, true, true),
+            "\x1b[33m########\x1b[0m"
+        );
 
-        // No skipped at completion renders fully cyan.
-        assert_eq!(render(10, 0, 10, 8, true, true), "\x1b[36m########\x1b[0m");
+        // All failed at completion renders fully red.
+        assert_eq!(
+            render(10, 0, 10, 10, 8, true, true),
+            "\x1b[31m########\x1b[0m"
+        );
+
+        // No skipped or failed at completion renders fully cyan.
+        assert_eq!(
+            render(10, 0, 0, 10, 8, true, true),
+            "\x1b[36m########\x1b[0m"
+        );
 
         // Plain mode emits no ANSI escapes.
-        assert_eq!(render(6, 2, 8, 8, false, false), "#####>--");
+        assert_eq!(render(6, 2, 1, 8, 8, false, false), "#####>--");
     }
 }

@@ -5,7 +5,7 @@ use std::io::ErrorKind;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use torrent_utils::{
-    BencodeError, CreateOptions, ProgressReporter, Torrent, TrError, TrFile, TrInfo,
+    BencodeError, CreateOptions, ProgressKind, ProgressReporter, Torrent, TrError, TrFile, TrInfo,
     VerificationOptions, WalkMode,
 };
 
@@ -201,7 +201,9 @@ fn chunked_hashing_preserves_cross_file_piece_hashes() {
 #[derive(Default)]
 struct RecordingProgress {
     total: AtomicUsize,
-    advanced: AtomicUsize,
+    processed: AtomicUsize,
+    failed: AtomicUsize,
+    skipped: AtomicUsize,
     finished: AtomicUsize,
     abandoned: AtomicUsize,
 }
@@ -211,8 +213,12 @@ impl ProgressReporter for RecordingProgress {
         self.total.store(total, Ordering::SeqCst);
     }
 
-    fn advance(&self, delta: usize) {
-        self.advanced.fetch_add(delta, Ordering::SeqCst);
+    fn advance(&self, delta: usize, kind: ProgressKind) {
+        match kind {
+            ProgressKind::Processed => self.processed.fetch_add(delta, Ordering::SeqCst),
+            ProgressKind::Failed => self.failed.fetch_add(delta, Ordering::SeqCst),
+            ProgressKind::Skipped => self.skipped.fetch_add(delta, Ordering::SeqCst),
+        };
     }
 
     fn finish(&self) {
@@ -237,9 +243,31 @@ fn reports_progress_for_every_piece() {
         .expect("create torrent");
 
     assert_eq!(progress.total.load(Ordering::SeqCst), 3);
-    assert_eq!(progress.advanced.load(Ordering::SeqCst), 3);
+    assert_eq!(progress.processed.load(Ordering::SeqCst), 3);
+    assert_eq!(progress.failed.load(Ordering::SeqCst), 0);
+    assert_eq!(progress.skipped.load(Ordering::SeqCst), 0);
     assert_eq!(progress.finished.load(Ordering::SeqCst), 1);
     assert_eq!(progress.abandoned.load(Ordering::SeqCst), 0);
+
+    // Corrupt the first piece while keeping file size identical -> 1 Failed, 2 Processed.
+    fs::write(&target, b"Xbcdefghij").expect("corrupt payload");
+    let verify_progress = RecordingProgress::default();
+    let report = torrent
+        .get_info()
+        .expect("torrent has info")
+        .verify(
+            &target,
+            &VerificationOptions { n_jobs: 2 },
+            Some(&verify_progress),
+        )
+        .expect("verify corrupted file");
+
+    assert_eq!(report.failed_pieces, vec![0]);
+    assert_eq!(verify_progress.total.load(Ordering::SeqCst), 3);
+    assert_eq!(verify_progress.processed.load(Ordering::SeqCst), 2);
+    assert_eq!(verify_progress.failed.load(Ordering::SeqCst), 1);
+    assert_eq!(verify_progress.skipped.load(Ordering::SeqCst), 0);
+    assert_eq!(verify_progress.finished.load(Ordering::SeqCst), 1);
 }
 
 #[test]

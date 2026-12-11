@@ -6,7 +6,7 @@ use rayon::{ThreadPoolBuilder, prelude::*};
 use crate::error::{TrError, TrResult};
 use crate::hash::{SHA1_HASH_SIZE, hash_piece_file, validate_n_jobs};
 use crate::piece::{FileHashInfo, calc_piece_layout};
-use crate::progress::{ProgressGuard, ProgressReporter};
+use crate::progress::{ProgressGuard, ProgressKind, ProgressReporter};
 use crate::tr_file::TrFile;
 use crate::tr_info::{TrInfo, total_file_length, validate_piece_layout};
 
@@ -221,7 +221,7 @@ fn verify_tr_files(
         }
     }
     if skipped_pieces > 0 {
-        progress.skip(skipped_pieces);
+        progress.advance(skipped_pieces, ProgressKind::Skipped);
     }
 
     let calc_piece_slices = hash_piece_file(
@@ -229,6 +229,7 @@ fn verify_tr_files(
         &piece_file_info,
         &f_path_list,
         Some(&pieces_to_check),
+        Some(piece_slices),
         &progress,
         n_jobs,
     )?;
