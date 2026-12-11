@@ -12,6 +12,8 @@ use crate::tr_file::TrFile;
 
 pub(crate) const SHA1_HASH_SIZE: usize = 20;
 const MAX_READ_BUFFER_SIZE: usize = 256 * 1024;
+const PROGRESS_BATCH_PIECES: usize = 64;
+const PROGRESS_BATCH_BYTES: usize = 16 * 1024 * 1024;
 
 pub(crate) fn hash_tr_files(
     base_path: &Path,
@@ -38,10 +40,7 @@ pub(crate) fn hash_tr_files(
         n_jobs,
     )?;
 
-    let mut pieces = Vec::with_capacity(piece_slices.len() * SHA1_HASH_SIZE);
-    for slice in piece_slices {
-        pieces.extend_from_slice(&slice);
-    }
+    let pieces = piece_slices.into_flattened();
 
     progress.finish();
 
@@ -121,13 +120,16 @@ fn hash_piece_chunk<'a>(
     progress: &ProgressGuard<'_>,
 ) -> TrResult<Vec<[u8; SHA1_HASH_SIZE]>> {
     let mut hashes = Vec::with_capacity(piece_chunk.len());
+    let mut batcher = ProgressBatcher::new(progress);
 
     for piece in piece_chunk {
         let mut hasher = Sha1::new();
+        let mut piece_bytes = 0usize;
         for file_hash_info in piece {
             let f_path = &f_path_list[file_hash_info.file_index];
             let mut offset = file_hash_info.file_offset as u64;
             let mut remaining = file_hash_info.length;
+            piece_bytes += remaining;
             while remaining > 0 {
                 let to_read = remaining.min(buf.len());
                 let buf_slice = &mut buf[..to_read];
@@ -143,10 +145,45 @@ fn hash_piece_chunk<'a>(
         hash.copy_from_slice(&calc_hash);
         hashes.push(hash);
 
-        progress.advance(1);
+        batcher.record(1, piece_bytes);
     }
+    batcher.flush();
 
     Ok(hashes)
+}
+
+struct ProgressBatcher<'a> {
+    progress: &'a ProgressGuard<'a>,
+    pending_pieces: usize,
+    pending_bytes: usize,
+}
+
+impl<'a> ProgressBatcher<'a> {
+    const fn new(progress: &'a ProgressGuard<'a>) -> Self {
+        Self {
+            progress,
+            pending_pieces: 0,
+            pending_bytes: 0,
+        }
+    }
+
+    fn record(&mut self, pieces: usize, bytes: usize) {
+        self.pending_pieces += pieces;
+        self.pending_bytes += bytes;
+        if self.pending_pieces >= PROGRESS_BATCH_PIECES
+            || self.pending_bytes >= PROGRESS_BATCH_BYTES
+        {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        if self.pending_pieces > 0 {
+            self.progress.advance(self.pending_pieces);
+            self.pending_pieces = 0;
+            self.pending_bytes = 0;
+        }
+    }
 }
 
 pub(crate) fn sha1_hex(hasher: Sha1) -> String {

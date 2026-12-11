@@ -1,5 +1,7 @@
 use std::fs::metadata;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use rayon::{ThreadPoolBuilder, prelude::*};
 
 use crate::error::{TrError, TrResult};
 use crate::hash::{SHA1_HASH_SIZE, hash_piece_file, validate_n_jobs};
@@ -145,6 +147,46 @@ impl TrInfo {
     }
 }
 
+const PARALLEL_METADATA_THRESHOLD: usize = 64;
+
+fn check_file_status(file: &TrFile, path: &Path) -> FileStatus {
+    if metadata(path)
+        .ok()
+        .is_some_and(|meta| meta.is_file() && meta.len() == file.length() as u64)
+    {
+        FileStatus::Ok
+    } else {
+        FileStatus::MissingOrSizeMismatch
+    }
+}
+
+fn check_file_statuses(
+    tr_files: &[TrFile],
+    f_path_list: &[PathBuf],
+    n_jobs: usize,
+) -> TrResult<Vec<FileStatus>> {
+    if n_jobs == 1 || tr_files.len() < PARALLEL_METADATA_THRESHOLD {
+        return Ok(tr_files
+            .iter()
+            .zip(f_path_list)
+            .map(|(file, path)| check_file_status(file, path))
+            .collect());
+    }
+
+    let pool = ThreadPoolBuilder::new()
+        .num_threads(n_jobs.min(tr_files.len()))
+        .build()
+        .map_err(|e| TrError::ThreadPool(format!("failed to create: {e}")))?;
+
+    Ok(pool.install(|| {
+        tr_files
+            .par_iter()
+            .zip(f_path_list.par_iter())
+            .map(|(file, path)| check_file_status(file, path))
+            .collect()
+    }))
+}
+
 fn verify_tr_files(
     piece_slices: &[[u8; SHA1_HASH_SIZE]],
     tr_files: &[TrFile],
@@ -160,35 +202,26 @@ fn verify_tr_files(
         .iter()
         .map(|file| file.join_full_path(base_path))
         .collect::<Vec<_>>();
-    let files = tr_files
-        .iter()
-        .zip(&f_path_list)
-        .map(|(file, path)| {
-            if metadata(path)
-                .ok()
-                .is_some_and(|meta| meta.is_file() && meta.len() == file.length() as u64)
-            {
-                FileStatus::Ok
-            } else {
-                FileStatus::MissingOrSizeMismatch
-            }
-        })
-        .collect();
+    let files = check_file_statuses(tr_files, &f_path_list, n_jobs)?;
     let mut failed_info = FailedInfo {
         files,
         pieces: vec![false; pieces_count],
     };
     let mut pieces_to_check = Vec::with_capacity(pieces_count);
+    let mut skipped_pieces = 0usize;
     for (index, piece) in piece_file_info.iter().enumerate() {
         if piece
             .iter()
             .any(|span| failed_info.files[span.file_index] == FileStatus::MissingOrSizeMismatch)
         {
             failed_info.mark_piece_failed(index, piece);
-            progress.advance(1);
+            skipped_pieces += 1;
         } else {
             pieces_to_check.push(index);
         }
+    }
+    if skipped_pieces > 0 {
+        progress.advance(skipped_pieces);
     }
 
     let calc_piece_slices = hash_piece_file(
