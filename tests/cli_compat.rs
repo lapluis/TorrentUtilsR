@@ -461,3 +461,70 @@ fn malformed_config_file_returns_error() {
     let stderr = text(&create.stderr);
     assert!(stderr.contains("Error parsing config file"), "{stderr}");
 }
+
+#[cfg(windows)]
+#[test]
+fn cli_handles_windows_long_paths_without_verbatim_prefix() {
+    let test_dir = TestDir::new("cli_win_long_path");
+    let long_segment = "segment_0123456789_abcdefghijklmnopqrstuvwxyz_0123456789";
+
+    let long_parent = test_dir
+        .path()
+        .join(long_segment)
+        .join(long_segment)
+        .join(long_segment);
+    let target_dir = long_parent.join("cli_release_root");
+    let deep_dir = target_dir.join(long_segment).join(long_segment);
+    let deep_file = deep_dir.join("deep_payload.bin");
+    let torrent_path = long_parent.join(format!("{long_segment}.torrent"));
+
+    assert!(deep_file.as_os_str().len() > 300);
+    assert!(torrent_path.as_os_str().len() > 260);
+
+    fs::create_dir_all(common::verbatim_path(&deep_dir)).expect("create deep directory");
+    fs::write(common::verbatim_path(&deep_file), vec![0x3c; 20_000]).expect("write deep payload");
+
+    let create = run(&[
+        path_string(&target_dir),
+        String::from("-g"),
+        test_dir.missing_config(),
+        String::from("-o"),
+        path_string(&torrent_path),
+        String::from("-l"),
+        String::from("14"),
+        String::from("-d"),
+    ]);
+    assert!(create.status.success(), "{}", text(&create.stderr));
+    let create_stdout = text(&create.stdout);
+    assert!(!create_stdout.contains(r"\\?\"), "{create_stdout}");
+
+    let info = run(&[
+        path_string(&torrent_path),
+        String::from("-g"),
+        test_dir.missing_config(),
+        String::from("-q"),
+    ]);
+    assert!(info.status.success(), "{}", text(&info.stderr));
+    let info_stdout = text(&info.stdout);
+    assert!(
+        info_stdout.contains("Name: cli_release_root"),
+        "{info_stdout}"
+    );
+    assert!(!info_stdout.contains(r"\\?\"), "{info_stdout}");
+
+    let verify = run(&[
+        path_string(&torrent_path),
+        path_string(&target_dir),
+        String::from("-g"),
+        test_dir.missing_config(),
+        String::from("-j"),
+        String::from("2"),
+    ]);
+    assert!(verify.status.success(), "{}", text(&verify.stderr));
+    let verify_stdout = text(&verify.stdout);
+    assert!(
+        verify_stdout.contains("All files are OK."),
+        "{verify_stdout}"
+    );
+    assert!(!verify_stdout.contains(r"\\?\"), "{verify_stdout}");
+}

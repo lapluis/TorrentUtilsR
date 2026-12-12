@@ -534,3 +534,56 @@ fn omits_top_level_hash_and_computes_info_hash_from_info_bytes() {
     assert_eq!(parsed.hash(), parsed.info().hash());
     assert_ne!(parsed.hash(), "0000000000000000000000000000000000000000");
 }
+
+#[cfg(windows)]
+#[test]
+fn creates_writes_reads_and_verifies_windows_long_paths() {
+    let test_dir = TestDir::new("win_long_path");
+    let long_segment = "segment_0123456789_abcdefghijklmnopqrstuvwxyz_0123456789";
+
+    // Build a root directory under TestDir whose nested files and sibling .torrent
+    // both exceed Windows legacy MAX_PATH (260 chars).
+    let long_parent = test_dir
+        .path()
+        .join(long_segment)
+        .join(long_segment)
+        .join(long_segment);
+    let target_dir = long_parent.join("release_root");
+    let deep_dir = target_dir.join(long_segment).join(long_segment);
+    let deep_file = deep_dir.join("payload_long_path_test.bin");
+    let torrent_path = long_parent.join(format!("{long_segment}.torrent"));
+
+    assert!(deep_file.as_os_str().len() > 300);
+    assert!(torrent_path.as_os_str().len() > 260);
+
+    // Use verbatim paths only for test fixture setup (the test runner itself has no manifest).
+    fs::create_dir_all(common::verbatim_path(&deep_dir)).expect("create deep directory");
+    fs::write(common::verbatim_path(&deep_file), vec![0xab; 10_000]).expect("write deep payload");
+
+    // Pass plain (non-verbatim) long paths to TorrentUtilsR library APIs.
+    let torrent = Torrent::create(&target_dir, utf8_metadata(), &create_options(4096), None)
+        .expect("create torrent from long path");
+    assert_eq!(torrent.info().name(), "release_root");
+    let files = torrent.info().files().expect("multi-file torrent");
+    assert_eq!(files.len(), 1);
+    assert_eq!(
+        files[0].path(),
+        &[
+            long_segment.to_string(),
+            long_segment.to_string(),
+            String::from("payload_long_path_test.bin"),
+        ]
+    );
+
+    torrent
+        .write_to_file(&torrent_path, false)
+        .expect("write torrent to long path");
+    let parsed = Torrent::read_torrent(&torrent_path).expect("read torrent from long path");
+    let report = parsed
+        .info()
+        .verify(&target_dir, &VerificationOptions { n_jobs: 2 }, None)
+        .expect("verify torrent at long path");
+    assert!(report.is_ok());
+    assert_eq!(report.total_files, 1);
+    assert_eq!(report.passed_files(), 1);
+}

@@ -6,6 +6,7 @@ use rayon::{ThreadPoolBuilder, prelude::*};
 use sha1::{Digest, Sha1};
 
 use crate::error::{TrError, TrResult};
+use crate::fs_path::os_path;
 use crate::piece::{FileHashInfo, PieceLayout, calc_piece_layout};
 use crate::progress::{ProgressGuard, ProgressKind, ProgressReporter};
 use crate::tr_file::TrFile;
@@ -24,9 +25,10 @@ pub(crate) fn hash_tr_files(
 ) -> TrResult<Vec<u8>> {
     validate_n_jobs(n_jobs)?;
     let piece_file_info = calc_piece_layout(tr_files, chunk_size)?;
+    let fs_base_path = os_path(base_path);
     let f_path_list = tr_files
         .iter()
-        .map(|file| file.join_full_path(base_path))
+        .map(|file| file.join_full_path(&fs_base_path))
         .collect::<Vec<_>>();
     let pieces_count = piece_file_info.len();
     let mut progress = ProgressGuard::begin(progress, pieces_count);

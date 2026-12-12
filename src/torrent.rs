@@ -10,6 +10,7 @@ use crate::codec::{
     write_bencode_string, write_bencode_string_list,
 };
 use crate::error::{BencodeError, TrError, TrResult};
+use crate::fs_path::os_path;
 use crate::hash::sha1_hex;
 use crate::progress::ProgressReporter;
 use crate::tr_file::TrFile;
@@ -66,15 +67,15 @@ impl Torrent {
     }
 
     pub fn write_to_file(&self, torrent_path: impl AsRef<Path>, force: bool) -> TrResult<()> {
-        let torrent_path = torrent_path.as_ref();
+        let torrent_path = os_path(torrent_path.as_ref());
         let bytes = self.to_bytes();
         let mut file = if force {
-            File::create(torrent_path)?
+            File::create(&torrent_path)?
         } else {
             OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .open(torrent_path)
+                .open(&torrent_path)
                 .map_err(|err| {
                     if err.kind() == ErrorKind::AlreadyExists {
                         ioError::new(ErrorKind::AlreadyExists, "output file already exists")
@@ -88,7 +89,7 @@ impl Torrent {
     }
 
     pub fn read_torrent(tr_path: impl AsRef<Path>) -> TrResult<Self> {
-        let bcode = read(tr_path)?;
+        let bcode = read(os_path(tr_path.as_ref()))?;
         Self::from_bytes(&bcode)
     }
 

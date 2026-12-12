@@ -6,6 +6,7 @@ use natord::compare_ignore_case;
 use walkdir::WalkDir;
 
 use crate::error::{TrError, TrResult};
+use crate::fs_path::os_path;
 use crate::tr_file::TrFile;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -53,7 +54,8 @@ pub(crate) fn walk_target(target_path: &Path, walk_mode: WalkMode) -> TrResult<W
                 base_path.display()
             ))
         })?;
-    let base_metadata = metadata(base_path)?;
+    let fs_base_path = os_path(base_path);
+    let base_metadata = metadata(&fs_base_path)?;
     let single_file = base_metadata.is_file();
     let mut tr_files = if single_file {
         vec![TrFile::new(
@@ -61,7 +63,7 @@ pub(crate) fn walk_target(target_path: &Path, walk_mode: WalkMode) -> TrResult<W
             Vec::new(),
         )]
     } else if base_metadata.is_dir() {
-        collect_dir_files(base_path)?
+        collect_dir_files(&fs_base_path)?
     } else {
         return Err(TrError::InvalidPath(
             "Target path is neither a file nor a directory".into(),

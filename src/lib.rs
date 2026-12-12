@@ -2,6 +2,7 @@
 
 mod codec;
 mod error;
+mod fs_path;
 mod hash;
 mod piece;
 mod progress;

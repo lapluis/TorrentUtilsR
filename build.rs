@@ -70,8 +70,22 @@ fn embed_version_resource(out_dir: &Path, package_version: &str, display_version
         .unwrap_or_else(|_| "TorrentUtilsR - BitTorrent CLI Utility".to_string());
     let license = env::var("CARGO_PKG_LICENSE").unwrap_or_else(|_| "GPL-3.0-only".to_string());
 
+    let manifest_content = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
+    </windowsSettings>
+  </application>
+</assembly>
+"#;
+    let manifest_path = out_dir.join("TorrentUtilsR.manifest");
+    write_if_changed(&manifest_path, manifest_content);
+
     let rc_content = format!(
         r#"#pragma code_page(65001)
+
+1 24 "TorrentUtilsR.manifest"
 
 1 VERSIONINFO
 FILEVERSION {major},{minor},{patch},0

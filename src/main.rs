@@ -8,6 +8,7 @@ use serde::Deserialize;
 
 mod cli_output;
 mod commands;
+mod fs_path;
 mod render;
 
 use crate::cli_output::outputln;
@@ -121,7 +122,7 @@ fn get_config_path() -> String {
 }
 
 fn load_config(args: &Args) -> Result<Config, commands::CliError> {
-    let mut config = match std::fs::read_to_string(&args.config) {
+    let mut config = match std::fs::read_to_string(fs_path::os_path(Path::new(&args.config))) {
         Ok(content) => {
             let parsed = toml::from_str::<Config>(&content).map_err(|err| {
                 commands::CliError::error(format!(

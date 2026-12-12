@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use rayon::{ThreadPoolBuilder, prelude::*};
 
 use crate::error::{TrError, TrResult};
+use crate::fs_path::os_path;
 use crate::hash::{SHA1_HASH_SIZE, hash_piece_file, validate_n_jobs};
 use crate::piece::{FileHashInfo, calc_piece_layout};
 use crate::progress::{ProgressGuard, ProgressKind, ProgressReporter};
@@ -198,9 +199,10 @@ fn verify_tr_files(
     let piece_file_info = calc_piece_layout(tr_files, piece_length)?;
     let pieces_count = piece_slices.len();
     let mut progress = ProgressGuard::begin(progress, pieces_count);
+    let fs_base_path = os_path(base_path);
     let f_path_list = tr_files
         .iter()
-        .map(|file| file.join_full_path(base_path))
+        .map(|file| file.join_full_path(&fs_base_path))
         .collect::<Vec<_>>();
     let files = check_file_statuses(tr_files, &f_path_list, n_jobs)?;
     let mut failed_info = FailedInfo {

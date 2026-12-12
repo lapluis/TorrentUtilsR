@@ -30,8 +30,20 @@ impl TestDir {
     }
 }
 
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) fn verbatim_path(path: &Path) -> PathBuf {
+    let abs = std::path::absolute(path).expect("resolve absolute path");
+    let mut verbatim = std::ffi::OsString::from(r"\\?\");
+    verbatim.push(abs.as_os_str());
+    PathBuf::from(verbatim)
+}
+
 impl Drop for TestDir {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        let _ = fs::remove_dir_all(verbatim_path(&self.0));
+        #[cfg(not(windows))]
         let _ = fs::remove_dir_all(&self.0);
     }
 }

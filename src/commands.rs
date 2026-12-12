@@ -11,6 +11,7 @@ use torrent_utils::{
 use crate::cli_output::{
     CliProgress, OutputStream, OutputStyle, outputln, print_styled_lines, print_verification_line,
 };
+use crate::fs_path::os_path;
 use crate::render::{file_tree, human_size, torrent_info};
 use crate::{Args, Config, NAME_VERSION};
 
@@ -149,7 +150,7 @@ fn resolve_overwrite_policy(
     force: bool,
     confirm: bool,
 ) -> Result<bool, CliError> {
-    if force || !Path::new(torrent_path).exists() {
+    if force || !os_path(Path::new(torrent_path)).exists() {
         return Ok(force);
     }
     if !confirm {
@@ -260,7 +261,7 @@ fn run_verify(inputs: &[String], args: &Args, config: &Config) -> Result<ExitCod
         .parent()
         .unwrap_or_else(|| Path::new(""))
         .join(tr_name);
-    if !resolved_target.exists() {
+    if !os_path(&resolved_target).exists() {
         return Err(CliError::error(format!(
             "Error: Target path '{}' does not exist",
             resolved_target.display()
