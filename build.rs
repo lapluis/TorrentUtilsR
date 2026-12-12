@@ -66,8 +66,6 @@ fn embed_version_resource(out_dir: &Path, package_version: &str, display_version
     let major = parse_version_part("CARGO_PKG_VERSION_MAJOR");
     let minor = parse_version_part("CARGO_PKG_VERSION_MINOR");
     let patch = parse_version_part("CARGO_PKG_VERSION_PATCH");
-    let description = env::var("CARGO_PKG_DESCRIPTION")
-        .unwrap_or_else(|_| "TorrentUtilsR - BitTorrent CLI Utility".to_string());
     let license = env::var("CARGO_PKG_LICENSE").unwrap_or_else(|_| "GPL-3.0-only".to_string());
 
     let manifest_content = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -100,7 +98,7 @@ BEGIN
     BEGIN
         BLOCK "040904b0"
         BEGIN
-            VALUE "FileDescription",  "{file_description}\0"
+            VALUE "FileDescription",  "TorrentUtils Rust\0"
             VALUE "FileVersion",      "{file_version}\0"
             VALUE "InternalName",     "TorrentUtilsR\0"
             VALUE "LegalCopyright",   "Licensed under {license}\0"
@@ -115,7 +113,6 @@ BEGIN
     END
 END
 "#,
-        file_description = escape_rc_string(&description),
         file_version = escape_rc_string(package_version),
         license = escape_rc_string(&license),
         product_version = escape_rc_string(display_version),
