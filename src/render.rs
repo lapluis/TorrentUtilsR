@@ -37,6 +37,18 @@ fn labeled_line(label: impl Into<String>, value: impl Into<String>) -> StyledLin
     vec![StyledSpan::label(label), StyledSpan::plain(value)]
 }
 
+fn format_creation_date(timestamp: i64) -> String {
+    // Whole-second timestamps need only NaiveDateTime's default display format.
+    let local = Local
+        .timestamp_opt(timestamp, 0)
+        .single()
+        .and_then(|dt| dt.naive_utc().checked_add_offset(*dt.offset()));
+    match local {
+        Some(dt) => format!(" {timestamp} [{dt}]"),
+        None => format!(" {timestamp}"),
+    }
+}
+
 pub(crate) fn torrent_info(torrent: &Torrent) -> Vec<StyledLine> {
     let mut lines: Vec<StyledLine> = vec![vec![StyledSpan::label("Torrent Info:")]];
 
@@ -76,12 +88,7 @@ pub(crate) fn torrent_info(torrent: &Torrent) -> Vec<StyledLine> {
         lines.push(labeled_line("  Created by:", format!(" {created_by}")));
     }
     if let Some(date) = torrent.creation_date() {
-        let value = if let Some(dt) = Local.timestamp_opt(date, 0).single() {
-            format!(" {date} [{}]", dt.format("%Y-%m-%d %H:%M:%S"))
-        } else {
-            format!(" {date}")
-        };
-        lines.push(labeled_line("  Creation date:", value));
+        lines.push(labeled_line("  Creation date:", format_creation_date(date)));
     }
     if let Some(encoding) = torrent.encoding() {
         lines.push(labeled_line("  Encoding:", format!(" {encoding}")));
@@ -269,6 +276,26 @@ impl Display for FileTree {
 mod tests {
     use super::*;
     use crate::cli_output::OutputStyle;
+
+    #[test]
+    fn creation_date_displays_local_time_to_the_second() {
+        let timestamp = Local
+            .with_ymd_and_hms(2024, 2, 29, 14, 5, 6)
+            .single()
+            .unwrap()
+            .timestamp();
+        assert_eq!(
+            format_creation_date(timestamp),
+            format!(" {timestamp} [2024-02-29 14:05:06]")
+        );
+    }
+
+    #[test]
+    fn creation_date_keeps_out_of_range_timestamps() {
+        for timestamp in [i64::MIN, i64::MAX] {
+            assert_eq!(format_creation_date(timestamp), format!(" {timestamp}"));
+        }
+    }
 
     #[test]
     fn torrent_info_uses_structured_label_spans() {
