@@ -13,6 +13,9 @@ mod verify;
 mod walk;
 
 pub use error::{BencodeError, TrError, TrResult};
+#[cfg(feature = "cli")]
+#[doc(hidden)]
+pub use fs_path::os_path;
 pub use progress::{ProgressKind, ProgressReporter};
 pub use torrent::{Torrent, TorrentMetadata};
 pub use tr_file::TrFile;

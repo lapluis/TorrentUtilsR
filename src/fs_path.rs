@@ -7,7 +7,7 @@ use std::path::Path;
 ///
 /// On non-Windows platforms this is a zero-cost borrow.
 #[cfg(windows)]
-pub(crate) fn os_path(path: &Path) -> Cow<'_, Path> {
+pub fn os_path(path: &Path) -> Cow<'_, Path> {
     use std::ffi::OsString;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::path::{Component, PathBuf, Prefix};
@@ -57,7 +57,7 @@ pub(crate) fn os_path(path: &Path) -> Cow<'_, Path> {
 }
 
 #[cfg(not(windows))]
-pub(crate) fn os_path(path: &Path) -> Cow<'_, Path> {
+pub fn os_path(path: &Path) -> Cow<'_, Path> {
     Cow::Borrowed(path)
 }
 

@@ -5,13 +5,12 @@ use std::process::ExitCode;
 use chrono::Local;
 use torrent_utils::{
     CreateOptions, ProgressReporter, Torrent, TorrentMetadata, TrInfo, VerificationOptions,
-    VerificationReport, WalkMode,
+    VerificationReport, WalkMode, os_path,
 };
 
 use crate::cli_output::{
     CliProgress, OutputStream, OutputStyle, outputln, print_styled_lines, print_verification_line,
 };
-use crate::fs_path::os_path;
 use crate::render::{file_tree, human_size, torrent_info};
 use crate::{Args, Config, NAME_VERSION};
 
