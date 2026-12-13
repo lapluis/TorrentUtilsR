@@ -16,7 +16,7 @@ fn create_options(piece_length: usize) -> CreateOptions {
         piece_length,
         private: true,
         n_jobs: 2,
-        walk_mode: WalkMode::Alphabetical,
+        walk_mode: WalkMode::Lexicographical,
         source: Some(String::from("library-test")),
     }
 }

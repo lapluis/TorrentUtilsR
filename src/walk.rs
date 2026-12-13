@@ -11,12 +11,19 @@ use crate::tr_file::TrFile;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum WalkMode {
+    /// Filesystem traversal order (unsorted `WalkDir` DFS).
     #[default]
     Default,
-    Alphabetical,
-    BreadthFirstAlphabetical, // tu like
-    BreadthFirstLevel,        // qb like
-    FileSize,
+    /// Case-insensitive natural sort with direct files before subdirectories (qBittorrent v1 compatible).
+    FilesFirstNatural,
+    /// Case-insensitive natural sort across path segments (files and subdirectories interleaved).
+    Natural,
+    /// Case-insensitive (lowercased) path-segment lexicographical order (Windows `tu.exe` compatible).
+    CaseInsensitiveLexicographical,
+    /// Case-sensitive UTF-8 path-segment lexicographical order (libtorrent v2/Hybrid payload order).
+    Lexicographical,
+    /// Descending file size order (largest first).
+    FileSizeDesc,
 }
 
 pub(crate) struct WalkedFiles {
@@ -25,12 +32,29 @@ pub(crate) struct WalkedFiles {
     pub(crate) files: Vec<TrFile>,
 }
 
-fn compare_paths(a: &[String], b: &[String], level_first: bool) -> cmp::Ordering {
+fn cmp_str_lowercase(a: &str, b: &str) -> cmp::Ordering {
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .cmp(b.chars().flat_map(char::to_lowercase))
+}
+
+fn compare_paths_lowercase_lex(a: &[String], b: &[String]) -> cmp::Ordering {
+    a.iter()
+        .zip(b.iter())
+        .find_map(|(seg_a, seg_b)| {
+            let cmp_res = cmp_str_lowercase(seg_a, seg_b);
+            (cmp_res != cmp::Ordering::Equal).then_some(cmp_res)
+        })
+        .unwrap_or_else(|| a.len().cmp(&b.len()))
+        .then_with(|| a.cmp(b))
+}
+
+fn compare_paths_natural(a: &[String], b: &[String], files_first: bool) -> cmp::Ordering {
     a.iter()
         .zip(b.iter())
         .enumerate()
         .find_map(|(depth, (seg_a, seg_b))| {
-            if level_first {
+            if files_first {
                 match (depth + 1 == a.len(), depth + 1 == b.len()) {
                     (true, false) => return Some(cmp::Ordering::Less),
                     (false, true) => return Some(cmp::Ordering::Greater),
@@ -122,16 +146,19 @@ fn relative_path_segments(rel: &Path) -> TrResult<Vec<String>> {
 fn sort_files(tr_files: &mut [TrFile], walk_mode: WalkMode) {
     match walk_mode {
         WalkMode::Default => {}
-        WalkMode::Alphabetical => {
+        WalkMode::FilesFirstNatural => {
+            tr_files.sort_by(|a, b| compare_paths_natural(a.path(), b.path(), true));
+        }
+        WalkMode::Natural => {
+            tr_files.sort_by(|a, b| compare_paths_natural(a.path(), b.path(), false));
+        }
+        WalkMode::CaseInsensitiveLexicographical => {
+            tr_files.sort_by(|a, b| compare_paths_lowercase_lex(a.path(), b.path()));
+        }
+        WalkMode::Lexicographical => {
             tr_files.sort_by(|a, b| a.path().cmp(b.path()));
         }
-        WalkMode::BreadthFirstAlphabetical => {
-            tr_files.sort_by(|a, b| compare_paths(a.path(), b.path(), false));
-        }
-        WalkMode::BreadthFirstLevel => {
-            tr_files.sort_by(|a, b| compare_paths(a.path(), b.path(), true));
-        }
-        WalkMode::FileSize => {
+        WalkMode::FileSizeDesc => {
             tr_files.sort_by_key(|file| cmp::Reverse(file.length()));
         }
     }
@@ -142,10 +169,11 @@ impl TryFrom<u8> for WalkMode {
     fn try_from(value: u8) -> TrResult<Self> {
         match value {
             0 => Ok(Self::Default),
-            1 => Ok(Self::Alphabetical),
-            2 => Ok(Self::BreadthFirstAlphabetical),
-            3 => Ok(Self::BreadthFirstLevel),
-            4 => Ok(Self::FileSize),
+            1 => Ok(Self::FilesFirstNatural),
+            2 => Ok(Self::Natural),
+            3 => Ok(Self::CaseInsensitiveLexicographical),
+            4 => Ok(Self::Lexicographical),
+            5 => Ok(Self::FileSizeDesc),
             _ => Err(TrError::InvalidConfig(format!(
                 "invalid walk mode: {value}"
             ))),
@@ -165,34 +193,83 @@ mod tests {
     }
 
     #[test]
-    fn breadth_first_alphabetical_compares_path_segments() {
+    fn case_insensitive_lexicographical_matches_windows_tu_order() {
+        // Digits compared lexicographically as text, not numerically.
         assert_eq!(
-            compare_paths(&path(&["a", "z"]), &path(&["b"]), false),
+            compare_paths_lowercase_lex(&path(&["ep_10.bin"]), &path(&["ep_2.bin"])),
+            cmp::Ordering::Less
+        );
+        // Lowercase folding puts '[' (91) before 'c' (99) before 'r' (114),
+        // and interleaves subdirectories with sibling files.
+        assert_eq!(
+            compare_paths_lowercase_lex(&path(&["[Airota]"]), &path(&["CDs", "01.flac"])),
             cmp::Ordering::Less
         );
         assert_eq!(
-            compare_paths(&path(&["dir"]), &path(&["dir", "a"]), false),
+            compare_paths_lowercase_lex(&path(&["CDs", "01.flac"]), &path(&["readme.txt"])),
+            cmp::Ordering::Less
+        );
+        assert_eq!(
+            compare_paths_lowercase_lex(
+                &path(&["Group_1", "Part_1", "a.bin"]),
+                &path(&["Group_1", "ReadMe.txt"]),
+            ),
+            cmp::Ordering::Less
+        );
+        // Case-insensitive comparison across directories.
+        assert_eq!(
+            compare_paths_lowercase_lex(&path(&["Dir_A", "b.bin"]), &path(&["dir_b", "a.bin"])),
             cmp::Ordering::Less
         );
     }
 
     #[test]
-    fn breadth_first_level_prioritizes_shallower_entries() {
+    fn natural_compares_path_segments_interleaved() {
         assert_eq!(
-            compare_paths(&path(&["a", "z"]), &path(&["b"]), true),
+            compare_paths_natural(&path(&["a", "z"]), &path(&["b"]), false),
+            cmp::Ordering::Less
+        );
+        assert_eq!(
+            compare_paths_natural(&path(&["dir"]), &path(&["dir", "a"]), false),
+            cmp::Ordering::Less
+        );
+        assert_eq!(
+            compare_paths_natural(&path(&["ep_2.bin"]), &path(&["ep_10.bin"]), false),
+            cmp::Ordering::Less
+        );
+    }
+
+    #[test]
+    fn files_first_natural_prioritizes_direct_files_over_subdirectories() {
+        assert_eq!(
+            compare_paths_natural(&path(&["a", "z"]), &path(&["b"]), true),
             cmp::Ordering::Greater
         );
         assert_eq!(
-            compare_paths(&path(&["b"]), &path(&["a", "z"]), true),
+            compare_paths_natural(&path(&["b"]), &path(&["a", "z"]), true),
             cmp::Ordering::Less
         );
         assert_eq!(
-            compare_paths(&path(&["dir", "x"]), &path(&["dir", "sub", "y"]), true),
+            compare_paths_natural(&path(&["dir", "x"]), &path(&["dir", "sub", "y"]), true),
             cmp::Ordering::Less
         );
         assert_eq!(
-            compare_paths(&path(&["dir", "a"]), &path(&["dir", "b"]), true),
+            compare_paths_natural(&path(&["dir", "ep_2"]), &path(&["dir", "ep_10"]), true),
             cmp::Ordering::Less
         );
+    }
+
+    #[test]
+    fn walk_mode_try_from_covers_all_variants() {
+        assert_eq!(WalkMode::try_from(0).unwrap(), WalkMode::Default);
+        assert_eq!(WalkMode::try_from(1).unwrap(), WalkMode::FilesFirstNatural);
+        assert_eq!(WalkMode::try_from(2).unwrap(), WalkMode::Natural);
+        assert_eq!(
+            WalkMode::try_from(3).unwrap(),
+            WalkMode::CaseInsensitiveLexicographical
+        );
+        assert_eq!(WalkMode::try_from(4).unwrap(), WalkMode::Lexicographical);
+        assert_eq!(WalkMode::try_from(5).unwrap(), WalkMode::FileSizeDesc);
+        assert!(WalkMode::try_from(6).is_err());
     }
 }

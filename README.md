@@ -87,7 +87,7 @@ Options:
   -c, --comment     comment
   -d, --no-date     no creation date
   -s, --source      torrent source
-  -w, --walk-mode   walk mode [default: 0]
+  -w, --walk-mode   walk mode (0..=5) [default: 0]
   -f, --force       force overwrite
   -j, --n-jobs      number of threads to use for create and verify modes [default: 1]
   -q, --quiet       hide progress bar and other non-error output
@@ -101,11 +101,12 @@ Options:
 
 The `-w, --walk-mode` option controls how files are ordered when creating torrents from directories:
 
-- **0 (Default)**: Standard directory traversal order
-- **1 (Alphabetical)**: Sort files alphabetically
-- **2 (Breadth-First Alphabetical)**: Breadth-first traversal with alphabetical sorting (TorrentUtils compatible)
-- **3 (Breadth-First Level)**: Breadth-first traversal by directory level (qBittorrent compatible)
-- **4 (File Size)**: Sort files by size
+- **0 (Default)**: Filesystem traversal order (unsorted depth-first walk)
+- **1 (Files-First Natural)**: Case-insensitive natural sort with direct files before subdirectories (qBittorrent v1 compatible)
+- **2 (Natural)**: Case-insensitive natural sort across path segments (files and subdirectories interleaved)
+- **3 (Case-Insensitive Lexicographical)**: Case-insensitive (lowercased) path-segment lexicographical order (Windows TorrentUtils / `tu.exe` compatible)
+- **4 (Lexicographical)**: Case-sensitive UTF-8 path-segment lexicographical order (matches libtorrent v2/Hybrid payload order)
+- **5 (File Size Desc)**: Sort files by size in descending order (largest first)
 
 ## Configuration
 
@@ -137,7 +138,7 @@ tracker_list = [
 - **`wait_exit`**: Boolean, wait for Enter key before exiting
 - **`confirm_overwrite`**: Boolean, ask before overwriting an existing torrent file (default: false). Enter `y` or `yes` to overwrite; any other response cancels creation. When disabled, an existing output file causes an error before torrent creation starts. `--force` bypasses the check
 - **`n_jobs`**: Integer, number of threads to use for create and verify modes (default: 1). The `-j, --n-jobs` command-line option overrides this value; the effective count is clamped to between 1 and the system's available parallelism
-- **`walk_mode`**: Integer (0-4), default file walking mode for directories
+- **`walk_mode`**: Integer (0-5), default file walking mode for directories
 - **`private`**: Boolean, creates private torrents by default
 - **`piece_size`**: Integer, piece size exponent (14-27), piece length will be 2^piece_size bytes
 - **`tracker_list`**: Array of tracker URLs to include in created torrents
@@ -174,15 +175,20 @@ TorrentUtilsR "My Series/" \
   --source "ExampleSource" \
   --announce "http://private-tracker.example.com/announce"
 
-# Create torrent with alphabetical file ordering
-TorrentUtilsR "My Directory/" \
-  --walk-mode 1 \
-  --output "sorted-torrent.torrent"
-
 # Create torrent with qBittorrent-compatible file ordering
 TorrentUtilsR "My Directory/" \
-  --walk-mode 3 \
+  --walk-mode 1 \
   --output "qbittorrent-compatible.torrent"
+
+# Create torrent with Windows TorrentUtils (tu.exe)-compatible file ordering
+TorrentUtilsR "My Directory/" \
+  --walk-mode 3 \
+  --output "tu-compatible.torrent"
+
+# Create torrent with lexicographical file ordering
+TorrentUtilsR "My Directory/" \
+  --walk-mode 4 \
+  --output "sorted-torrent.torrent"
 ```
 
 ### Verification Example
@@ -234,7 +240,7 @@ let options = CreateOptions {
     piece_length: 1 << 20,
     private: false,
     n_jobs: 4,
-    walk_mode: WalkMode::Alphabetical,
+    walk_mode: WalkMode::Lexicographical,
     source: None,
 };
 
