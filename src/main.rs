@@ -86,7 +86,7 @@ struct Args {
     #[argh(option, short = 's')]
     source: Option<String>,
 
-    /// walk mode (0..=5) [default: 0]
+    /// walk mode (0..=7) [default: 0]
     #[argh(option, short = 'w')]
     walk_mode: Option<u8>,
 

@@ -87,7 +87,7 @@ Options:
   -c, --comment     comment
   -d, --no-date     no creation date
   -s, --source      torrent source
-  -w, --walk-mode   walk mode (0..=5) [default: 0]
+  -w, --walk-mode   walk mode (0..=7) [default: 0]
   -f, --force       force overwrite
   -j, --n-jobs      number of threads to use for create and verify modes [default: 1]
   -q, --quiet       hide progress bar and other non-error output
@@ -107,6 +107,8 @@ The `-w, --walk-mode` option controls how files are ordered when creating torren
 - **3 (Case-Insensitive Lexicographical)**: Case-insensitive (lowercased) path-segment lexicographical order (Windows TorrentUtils / `tu.exe` compatible)
 - **4 (Lexicographical)**: Case-sensitive UTF-8 path-segment lexicographical order (matches libtorrent v2/Hybrid payload order)
 - **5 (File Size Desc)**: Sort files by size in descending order (largest first)
+- **6 (Files-First Extension Natural)**: Same directory files before subdirectories, grouped by lowercase file extension alphabetically, with natural sort inside each group
+- **7 (Files-First Extension Size Desc Natural)**: Same directory files before subdirectories, grouped by descending total size per file extension within each directory (lowercase extension tie-breaker), with natural sort inside each group
 
 ## Configuration
 
@@ -138,7 +140,7 @@ tracker_list = [
 - **`wait_exit`**: Boolean, wait for Enter key before exiting
 - **`confirm_overwrite`**: Boolean, ask before overwriting an existing torrent file (default: false). Enter `y` or `yes` to overwrite; any other response cancels creation. When disabled, an existing output file causes an error before torrent creation starts. `--force` bypasses the check
 - **`n_jobs`**: Integer, number of threads to use for create and verify modes (default: 1). The `-j, --n-jobs` command-line option overrides this value; the effective count is clamped to between 1 and the system's available parallelism
-- **`walk_mode`**: Integer (0-5), default file walking mode for directories
+- **`walk_mode`**: Integer (0-7), default file walking mode for directories
 - **`private`**: Boolean, creates private torrents by default
 - **`piece_size`**: Integer, piece size exponent (14-27), piece length will be 2^piece_size bytes
 - **`tracker_list`**: Array of tracker URLs to include in created torrents
