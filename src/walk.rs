@@ -37,53 +37,17 @@ pub(crate) struct WalkedFiles {
     pub(crate) files: Vec<TrFile>,
 }
 
-fn cmp_str_lowercase(a: &str, b: &str) -> cmp::Ordering {
-    a.chars()
-        .flat_map(char::to_lowercase)
-        .cmp(b.chars().flat_map(char::to_lowercase))
-}
-
-fn compare_paths_lowercase_lex(a: &[String], b: &[String]) -> cmp::Ordering {
-    a.iter()
-        .zip(b.iter())
-        .find_map(|(seg_a, seg_b)| {
-            let cmp_res = cmp_str_lowercase(seg_a, seg_b);
-            (cmp_res != cmp::Ordering::Equal).then_some(cmp_res)
-        })
-        .unwrap_or_else(|| a.len().cmp(&b.len()))
-        .then_with(|| a.cmp(b))
-}
-
-fn compare_paths_natural(a: &[String], b: &[String], files_first: bool) -> cmp::Ordering {
-    a.iter()
-        .zip(b.iter())
-        .enumerate()
-        .find_map(|(depth, (seg_a, seg_b))| {
-            if files_first {
-                match (depth + 1 == a.len(), depth + 1 == b.len()) {
-                    (true, false) => return Some(cmp::Ordering::Less),
-                    (false, true) => return Some(cmp::Ordering::Greater),
-                    _ => {}
-                }
-            }
-            let cmp_res = compare_ignore_case(seg_a, seg_b);
-            (cmp_res != cmp::Ordering::Equal).then_some(cmp_res)
-        })
-        .unwrap_or_else(|| a.len().cmp(&b.len()))
-}
-
 pub(crate) fn walk_target(target_path: &Path, walk_mode: WalkMode) -> TrResult<WalkedFiles> {
-    let base_path = target_path;
-    let name = base_path
+    let name = target_path
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| {
             TrError::InvalidPath(format!(
                 "Invalid file name in path: {}",
-                base_path.display()
+                target_path.display()
             ))
         })?;
-    let fs_base_path = os_path(base_path);
+    let fs_base_path = os_path(target_path);
     let base_metadata = metadata(&fs_base_path)?;
     let single_file = base_metadata.is_file();
     let mut tr_files = if single_file {
@@ -148,6 +112,12 @@ fn relative_path_segments(rel: &Path) -> TrResult<Vec<String>> {
         .collect()
 }
 
+fn cmp_str_lowercase(a: &str, b: &str) -> cmp::Ordering {
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .cmp(b.chars().flat_map(char::to_lowercase))
+}
+
 fn file_extension(filename: &str) -> &str {
     Path::new(filename)
         .extension()
@@ -155,11 +125,22 @@ fn file_extension(filename: &str) -> &str {
         .unwrap_or("")
 }
 
-fn compare_paths_files_first_ext(
+fn compare_paths_lowercase_lex(a: &[String], b: &[String]) -> cmp::Ordering {
+    a.iter()
+        .zip(b.iter())
+        .find_map(|(seg_a, seg_b)| {
+            let cmp_res = cmp_str_lowercase(seg_a, seg_b);
+            (cmp_res != cmp::Ordering::Equal).then_some(cmp_res)
+        })
+        .unwrap_or_else(|| a.len().cmp(&b.len()))
+        .then_with(|| a.cmp(b))
+}
+
+fn compare_paths_natural(
     a: &[String],
     b: &[String],
-    group_size_a: Option<u128>,
-    group_size_b: Option<u128>,
+    files_first: bool,
+    cmp_files: impl Fn(&str, &str) -> cmp::Ordering,
 ) -> cmp::Ordering {
     a.iter()
         .zip(b.iter())
@@ -167,69 +148,78 @@ fn compare_paths_files_first_ext(
         .find_map(|(depth, (seg_a, seg_b))| {
             let a_is_file = depth + 1 == a.len();
             let b_is_file = depth + 1 == b.len();
-            match (a_is_file, b_is_file) {
-                (true, false) => return Some(cmp::Ordering::Less),
-                (false, true) => return Some(cmp::Ordering::Greater),
-                (true, true) => {
-                    let size_cmp = match (group_size_a, group_size_b) {
-                        (Some(sa), Some(sb)) => sb.cmp(&sa),
-                        _ => cmp::Ordering::Equal,
-                    };
-                    let ord = size_cmp
-                        .then_with(|| {
-                            cmp_str_lowercase(file_extension(seg_a), file_extension(seg_b))
-                        })
-                        .then_with(|| compare_ignore_case(seg_a, seg_b));
-                    return (ord != cmp::Ordering::Equal).then_some(ord);
+            if files_first {
+                match (a_is_file, b_is_file) {
+                    (true, false) => return Some(cmp::Ordering::Less),
+                    (false, true) => return Some(cmp::Ordering::Greater),
+                    _ => {}
                 }
-                (false, false) => {}
             }
-            let cmp_res = compare_ignore_case(seg_a, seg_b);
+            let cmp_res = if a_is_file && b_is_file {
+                cmp_files(seg_a, seg_b)
+            } else {
+                compare_ignore_case(seg_a, seg_b)
+            };
             (cmp_res != cmp::Ordering::Equal).then_some(cmp_res)
         })
         .unwrap_or_else(|| a.len().cmp(&b.len()))
 }
 
+fn compare_files_by_extension(a: &str, b: &str) -> cmp::Ordering {
+    cmp_str_lowercase(file_extension(a), file_extension(b)).then_with(|| compare_ignore_case(a, b))
+}
+
 fn sort_files_by_extension_size(tr_files: &mut Vec<TrFile>) {
-    let mut group_sizes: HashMap<(&[String], String), u128> = HashMap::new();
+    let mut group_ids: HashMap<(&[String], String), usize> = HashMap::new();
+    let mut group_sizes: Vec<u128> = Vec::new();
+    let mut file_groups: Vec<usize> = Vec::with_capacity(tr_files.len());
+
     for file in tr_files.iter() {
-        let Some((name, parent)) = file.path().split_last() else {
-            continue;
+        let id = if let Some((name, parent)) = file.path().split_last() {
+            let key = (parent, file_extension(name).to_lowercase());
+            let id = *group_ids.entry(key).or_insert_with(|| {
+                let next_id = group_sizes.len();
+                group_sizes.push(0);
+                next_id
+            });
+            group_sizes[id] += file.length() as u128;
+            id
+        } else {
+            usize::MAX
         };
-        let ext = file_extension(name).to_lowercase();
-        *group_sizes.entry((parent, ext)).or_default() += file.length() as u128;
+        file_groups.push(id);
     }
+    drop(group_ids);
 
-    let sizes: Vec<u128> = tr_files
-        .iter()
-        .map(|file| {
-            file.path()
-                .split_last()
-                .and_then(|(name, parent)| {
-                    group_sizes
-                        .get(&(parent, file_extension(name).to_lowercase()))
-                        .copied()
-                })
-                .unwrap_or(0)
-        })
+    let mut keyed: Vec<(TrFile, u128)> = tr_files
+        .drain(..)
+        .zip(file_groups)
+        .map(|(file, id)| (file, group_sizes.get(id).copied().unwrap_or(0)))
         .collect();
-    drop(group_sizes);
-
-    let mut keyed: Vec<(TrFile, u128)> = tr_files.drain(..).zip(sizes).collect();
     keyed.sort_by(|(a, sa), (b, sb)| {
-        compare_paths_files_first_ext(a.path(), b.path(), Some(*sa), Some(*sb))
+        compare_paths_natural(a.path(), b.path(), true, |name_a, name_b| {
+            sb.cmp(sa)
+                .then_with(|| compare_files_by_extension(name_a, name_b))
+        })
     });
     tr_files.extend(keyed.into_iter().map(|(file, _)| file));
 }
 
 fn sort_files(tr_files: &mut Vec<TrFile>, walk_mode: WalkMode) {
+    if tr_files.len() <= 1 {
+        return;
+    }
     match walk_mode {
         WalkMode::Default => {}
         WalkMode::FilesFirstNatural => {
-            tr_files.sort_by(|a, b| compare_paths_natural(a.path(), b.path(), true));
+            tr_files.sort_by(|a, b| {
+                compare_paths_natural(a.path(), b.path(), true, compare_ignore_case)
+            });
         }
         WalkMode::Natural => {
-            tr_files.sort_by(|a, b| compare_paths_natural(a.path(), b.path(), false));
+            tr_files.sort_by(|a, b| {
+                compare_paths_natural(a.path(), b.path(), false, compare_ignore_case)
+            });
         }
         WalkMode::CaseInsensitiveLexicographical => {
             tr_files.sort_by(|a, b| compare_paths_lowercase_lex(a.path(), b.path()));
@@ -241,7 +231,9 @@ fn sort_files(tr_files: &mut Vec<TrFile>, walk_mode: WalkMode) {
             tr_files.sort_by_key(|file| cmp::Reverse(file.length()));
         }
         WalkMode::FilesFirstExtensionNatural => {
-            tr_files.sort_by(|a, b| compare_paths_files_first_ext(a.path(), b.path(), None, None));
+            tr_files.sort_by(|a, b| {
+                compare_paths_natural(a.path(), b.path(), true, compare_files_by_extension)
+            });
         }
         WalkMode::FilesFirstExtensionSizeDescNatural => {
             sort_files_by_extension_size(tr_files);
@@ -313,15 +305,30 @@ mod tests {
     #[test]
     fn natural_compares_path_segments_interleaved() {
         assert_eq!(
-            compare_paths_natural(&path(&["a", "z"]), &path(&["b"]), false),
+            compare_paths_natural(
+                &path(&["a", "z"]),
+                &path(&["b"]),
+                false,
+                compare_ignore_case
+            ),
             cmp::Ordering::Less
         );
         assert_eq!(
-            compare_paths_natural(&path(&["dir"]), &path(&["dir", "a"]), false),
+            compare_paths_natural(
+                &path(&["dir"]),
+                &path(&["dir", "a"]),
+                false,
+                compare_ignore_case
+            ),
             cmp::Ordering::Less
         );
         assert_eq!(
-            compare_paths_natural(&path(&["ep_2.bin"]), &path(&["ep_10.bin"]), false),
+            compare_paths_natural(
+                &path(&["ep_2.bin"]),
+                &path(&["ep_10.bin"]),
+                false,
+                compare_ignore_case,
+            ),
             cmp::Ordering::Less
         );
     }
@@ -329,19 +336,29 @@ mod tests {
     #[test]
     fn files_first_natural_prioritizes_direct_files_over_subdirectories() {
         assert_eq!(
-            compare_paths_natural(&path(&["a", "z"]), &path(&["b"]), true),
+            compare_paths_natural(&path(&["a", "z"]), &path(&["b"]), true, compare_ignore_case),
             cmp::Ordering::Greater
         );
         assert_eq!(
-            compare_paths_natural(&path(&["b"]), &path(&["a", "z"]), true),
+            compare_paths_natural(&path(&["b"]), &path(&["a", "z"]), true, compare_ignore_case),
             cmp::Ordering::Less
         );
         assert_eq!(
-            compare_paths_natural(&path(&["dir", "x"]), &path(&["dir", "sub", "y"]), true),
+            compare_paths_natural(
+                &path(&["dir", "x"]),
+                &path(&["dir", "sub", "y"]),
+                true,
+                compare_ignore_case,
+            ),
             cmp::Ordering::Less
         );
         assert_eq!(
-            compare_paths_natural(&path(&["dir", "ep_2"]), &path(&["dir", "ep_10"]), true),
+            compare_paths_natural(
+                &path(&["dir", "ep_2"]),
+                &path(&["dir", "ep_10"]),
+                true,
+                compare_ignore_case,
+            ),
             cmp::Ordering::Less
         );
     }
