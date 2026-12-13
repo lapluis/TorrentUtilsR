@@ -1,5 +1,4 @@
 use std::cmp;
-use std::collections::HashMap;
 use std::fs::metadata;
 use std::path::{Component, Path};
 
@@ -170,75 +169,96 @@ fn compare_files_by_extension(a: &str, b: &str) -> cmp::Ordering {
 }
 
 fn sort_files_by_extension_size(tr_files: &mut Vec<TrFile>) {
-    let mut group_ids: HashMap<(&[String], String), usize> = HashMap::new();
-    let mut group_sizes: Vec<u128> = Vec::new();
-    let mut file_groups: Vec<usize> = Vec::with_capacity(tr_files.len());
+    // First sort by FilesFirstExtensionNatural so every directory's direct files
+    // form a contiguous slice, partitioned into contiguous lowercase-extension runs.
+    sort_files(tr_files, WalkMode::FilesFirstExtensionNatural);
 
-    for file in tr_files.iter() {
-        let id = if let Some((name, parent)) = file.path().split_last() {
-            let key = (parent, file_extension(name).to_lowercase());
-            let id = *group_ids.entry(key).or_insert_with(|| {
-                let next_id = group_sizes.len();
-                group_sizes.push(0);
-                next_id
-            });
-            group_sizes[id] += file.length() as u128;
-            id
-        } else {
-            usize::MAX
-        };
-        file_groups.push(id);
+    let mut runs: Vec<(usize, usize, u128)> = Vec::new();
+    let mut order: Vec<(usize, usize)> = Vec::with_capacity(tr_files.len());
+    let mut dir_start = 0;
+
+    while dir_start < tr_files.len() {
+        let dir_parent = parent_segments(tr_files[dir_start].path());
+        let mut dir_end = dir_start + 1;
+        while dir_end < tr_files.len() && parent_segments(tr_files[dir_end].path()) == dir_parent {
+            dir_end += 1;
+        }
+
+        runs.clear();
+        let mut ext_start = dir_start;
+        while ext_start < dir_end {
+            let ext = file_extension(file_name(tr_files[ext_start].path()));
+            let mut total = tr_files[ext_start].length() as u128;
+            let mut ext_end = ext_start + 1;
+            while ext_end < dir_end
+                && cmp_str_lowercase(file_extension(file_name(tr_files[ext_end].path())), ext)
+                    == cmp::Ordering::Equal
+            {
+                total += tr_files[ext_end].length() as u128;
+                ext_end += 1;
+            }
+            runs.push((ext_start, ext_end, total));
+            ext_start = ext_end;
+        }
+
+        // Stable descending sort by group total size; ties keep lowercase-extension order.
+        for i in 1..runs.len() {
+            let mut j = i;
+            while j > 0 && runs[j].2 > runs[j - 1].2 {
+                runs.swap(j, j - 1);
+                j -= 1;
+            }
+        }
+        for &(start, end, _) in &runs {
+            order.push((start, end));
+        }
+
+        dir_start = dir_end;
     }
-    drop(group_ids);
 
-    let mut keyed: Vec<(TrFile, u128)> = tr_files
-        .drain(..)
-        .zip(file_groups)
-        .map(|(file, id)| (file, group_sizes.get(id).copied().unwrap_or(0)))
-        .collect();
-    keyed.sort_by(|(a, sa), (b, sb)| {
-        compare_paths_natural(a.path(), b.path(), true, |name_a, name_b| {
-            sb.cmp(sa)
-                .then_with(|| compare_files_by_extension(name_a, name_b))
-        })
-    });
-    tr_files.extend(keyed.into_iter().map(|(file, _)| file));
+    let mut slots: Vec<Option<TrFile>> = tr_files.drain(..).map(Some).collect();
+    for (start, end) in order {
+        for slot in &mut slots[start..end] {
+            if let Some(file) = slot.take() {
+                tr_files.push(file);
+            }
+        }
+    }
+}
+
+fn parent_segments(path: &[String]) -> &[String] {
+    path.split_last().map_or(&[], |(_, parent)| parent)
+}
+
+fn file_name(path: &[String]) -> &str {
+    path.last().map_or("", String::as_str)
+}
+
+fn compare_for_mode(a: &TrFile, b: &TrFile, walk_mode: WalkMode) -> cmp::Ordering {
+    match walk_mode {
+        WalkMode::FilesFirstNatural => {
+            compare_paths_natural(a.path(), b.path(), true, compare_ignore_case)
+        }
+        WalkMode::Natural => compare_paths_natural(a.path(), b.path(), false, compare_ignore_case),
+        WalkMode::CaseInsensitiveLexicographical => compare_paths_lowercase_lex(a.path(), b.path()),
+        WalkMode::Lexicographical => a.path().cmp(b.path()),
+        WalkMode::FileSizeDesc => b.length().cmp(&a.length()),
+        WalkMode::FilesFirstExtensionNatural => {
+            compare_paths_natural(a.path(), b.path(), true, compare_files_by_extension)
+        }
+        WalkMode::Default | WalkMode::FilesFirstExtensionSizeDescNatural => cmp::Ordering::Equal,
+    }
 }
 
 fn sort_files(tr_files: &mut Vec<TrFile>, walk_mode: WalkMode) {
-    if tr_files.len() <= 1 {
+    if tr_files.len() <= 1 || walk_mode == WalkMode::Default {
         return;
     }
-    match walk_mode {
-        WalkMode::Default => {}
-        WalkMode::FilesFirstNatural => {
-            tr_files.sort_by(|a, b| {
-                compare_paths_natural(a.path(), b.path(), true, compare_ignore_case)
-            });
-        }
-        WalkMode::Natural => {
-            tr_files.sort_by(|a, b| {
-                compare_paths_natural(a.path(), b.path(), false, compare_ignore_case)
-            });
-        }
-        WalkMode::CaseInsensitiveLexicographical => {
-            tr_files.sort_by(|a, b| compare_paths_lowercase_lex(a.path(), b.path()));
-        }
-        WalkMode::Lexicographical => {
-            tr_files.sort_by(|a, b| a.path().cmp(b.path()));
-        }
-        WalkMode::FileSizeDesc => {
-            tr_files.sort_by_key(|file| cmp::Reverse(file.length()));
-        }
-        WalkMode::FilesFirstExtensionNatural => {
-            tr_files.sort_by(|a, b| {
-                compare_paths_natural(a.path(), b.path(), true, compare_files_by_extension)
-            });
-        }
-        WalkMode::FilesFirstExtensionSizeDescNatural => {
-            sort_files_by_extension_size(tr_files);
-        }
+    if walk_mode == WalkMode::FilesFirstExtensionSizeDescNatural {
+        sort_files_by_extension_size(tr_files);
+        return;
     }
+    tr_files.sort_by(|a, b| compare_for_mode(a, b, walk_mode));
 }
 
 impl TryFrom<u8> for WalkMode {
