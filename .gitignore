@@ -21,4 +21,5 @@
 
 # Others
 # config for TorrentUtilsR
+/TorrentUtilsR.conf
 /config.toml

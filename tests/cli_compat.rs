@@ -57,6 +57,15 @@ fn version_and_help_are_available() {
     assert!(stdout.contains("A utility for working with torrent files."));
     assert!(stdout.contains("--print-tree"));
     assert!(stdout.contains("--version"));
+    assert!(stdout.contains("TorrentUtilsR.conf"));
+}
+
+#[test]
+fn misspelled_option_suggests_the_closest_flag() {
+    let output = run(&[String::from("--privat")]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = text(&output.stderr);
+    assert!(stderr.contains("--private"), "{stderr}");
 }
 
 #[test]
@@ -222,7 +231,7 @@ fn directory_tree_and_config_file_are_supported() {
     let payload = test_dir.path().join("payload");
     let nested = payload.join("nested");
     let torrent = test_dir.path().join("directory.torrent");
-    let config = test_dir.path().join("config.toml");
+    let config = test_dir.path().join("TorrentUtilsR.conf");
     fs::create_dir(&payload).expect("create payload directory");
     fs::create_dir(&nested).expect("create nested directory");
     fs::write(payload.join("a.txt"), b"a").expect("write first file");
@@ -232,8 +241,9 @@ fn directory_tree_and_config_file_are_supported() {
         concat!(
             "piece_size = 14\n",
             "private = true\n",
-            "source = \"config-source\"\n",
-            "tracker_list = [\"https://config.example/announce\"]\n",
+            "source = config-source\n",
+            "tracker = https://config.example/announce?x=1&y=2\n",
+            "tracker = udp://second.example:123/announce\n",
             "walk_mode = 1\n",
         ),
     )
@@ -260,7 +270,8 @@ fn directory_tree_and_config_file_are_supported() {
     let stdout = text(&info.stdout);
     assert!(stdout.contains("Private: true"));
     assert!(stdout.contains("Source: config-source"));
-    assert!(stdout.contains("Tier 0: https://config.example/announce"));
+    assert!(stdout.contains("Tier 0: https://config.example/announce?x=1&y=2"));
+    assert!(stdout.contains("Tier 1: udp://second.example:123/announce"));
     assert!(stdout.contains("Files:  2"));
 
     let tree = run(&[
@@ -275,6 +286,90 @@ fn directory_tree_and_config_file_are_supported() {
     assert!(stdout.contains("├── a.txt"));
     assert!(stdout.contains("└── nested"));
     assert!(stdout.contains("    └── b.txt"));
+}
+
+#[test]
+fn cli_overrides_config_before_create_validation() {
+    let test_dir = TestDir::new("config_override");
+    let payload = test_dir.path().join("payload.bin");
+    let config = test_dir.path().join("custom.conf");
+    fs::write(&payload, b"data").unwrap();
+    fs::write(
+        &config,
+        concat!(
+            "piece_size = 13\nwalk_mode = 8\nn_jobs = 0\nsource = old\n",
+            "tracker = https://config.example/announce\n",
+        ),
+    )
+    .unwrap();
+    for (index, announce) in ["https://cli.example/announce", ""].into_iter().enumerate() {
+        let torrent = test_dir.path().join(format!("out{index}.torrent"));
+        let create = Command::new(binary_path())
+            .arg(&payload)
+            .arg("--config")
+            .arg(&config)
+            .arg("-o")
+            .arg(&torrent)
+            .args(["-q", "-l", "14", "-w", "0", "-s", "new", "-a", announce])
+            .output()
+            .unwrap();
+        assert!(create.status.success(), "{}", text(&create.stderr));
+        assert!(create.stdout.is_empty());
+        let parsed = torrent_utils::Torrent::read_torrent(&torrent).unwrap();
+        assert_eq!(parsed.info().piece_length(), 1 << 14);
+        assert_eq!(parsed.info().source(), Some("new"));
+        if announce.is_empty() {
+            assert!(parsed.announce().is_none());
+            assert!(parsed.announce_list().is_none());
+        } else {
+            assert_eq!(parsed.announce(), Some(announce));
+            assert_eq!(parsed.announce_list().unwrap().len(), 1);
+        }
+    }
+}
+
+#[test]
+fn legacy_toml_is_silently_ignored() {
+    let test_dir = TestDir::new("legacy_config");
+    let exe = test_dir
+        .path()
+        .join(format!("renamed{}", std::env::consts::EXE_SUFFIX));
+    fs::copy(binary_path(), &exe).unwrap();
+    let payload = test_dir.path().join("payload.bin");
+    let torrent = test_dir.path().join("out.torrent");
+    let legacy = test_dir.path().join("config.toml");
+    fs::write(&payload, b"test").unwrap();
+    fs::write(&legacy, "private = true\n").unwrap();
+    let create = |args: &[&str]| {
+        Command::new(&exe)
+            .arg(&payload)
+            .arg("-f")
+            .arg("-o")
+            .arg(&torrent)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for args in [&[][..], &["-g", legacy.to_str().unwrap()]] {
+        let created = create(args);
+        assert!(created.status.success(), "{}", text(&created.stderr));
+        assert!(!text(&created.stdout).contains("Config loaded."));
+        assert!(!text(&created.stderr).contains("config.toml"));
+        let parsed = torrent_utils::Torrent::read_torrent(&torrent).unwrap();
+        assert!(!parsed.info().is_private());
+    }
+    fs::write(
+        test_dir.path().join("TorrentUtilsR.conf"),
+        "source = current\n",
+    )
+    .unwrap();
+    let created = create(&[]);
+    assert!(created.status.success(), "{}", text(&created.stderr));
+    assert!(text(&created.stdout).contains("Config loaded."));
+    let parsed = torrent_utils::Torrent::read_torrent(torrent).unwrap();
+    assert_eq!(parsed.info().source(), Some("current"));
+    assert!(!parsed.info().is_private());
+    assert_eq!(fs::read_to_string(legacy).unwrap(), "private = true\n");
 }
 
 #[test]
@@ -447,9 +542,9 @@ fn trailing_slash_directory_creates_sibling_torrent() {
 fn malformed_config_file_returns_error() {
     let test_dir = TestDir::new("malformed_config");
     let payload = test_dir.path().join("payload.bin");
-    let config = test_dir.path().join("bad.toml");
+    let config = test_dir.path().join("bad.conf");
     fs::write(&payload, b"data").expect("write payload");
-    fs::write(&config, "piece_size = \"not-a-number\"\n").expect("write malformed config");
+    fs::write(&config, "# comment\npiece_size = not-a-number\n").expect("write malformed config");
 
     let create = run(&[
         path_string(&payload),
@@ -460,6 +555,12 @@ fn malformed_config_file_returns_error() {
     assert_eq!(create.status.code(), Some(1));
     let stderr = text(&create.stderr);
     assert!(stderr.contains("Error parsing config file"), "{stderr}");
+    assert!(
+        stderr.contains("bad.conf") && stderr.contains("line 2"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("piece_size"), "{stderr}");
+    assert!(!test_dir.path().join("payload.bin.torrent").exists());
 }
 
 #[cfg(windows)]
@@ -477,17 +578,19 @@ fn cli_handles_windows_long_paths_without_verbatim_prefix() {
     let deep_dir = target_dir.join(long_segment).join(long_segment);
     let deep_file = deep_dir.join("deep_payload.bin");
     let torrent_path = long_parent.join(format!("{long_segment}.torrent"));
+    let config = long_parent.join(format!("{long_segment}.conf"));
 
     assert!(deep_file.as_os_str().len() > 300);
     assert!(torrent_path.as_os_str().len() > 260);
 
     fs::create_dir_all(common::verbatim_path(&deep_dir)).expect("create deep directory");
+    fs::write(common::verbatim_path(&config), "source = long-path\n").unwrap();
     fs::write(common::verbatim_path(&deep_file), vec![0x3c; 20_000]).expect("write deep payload");
 
     let create = run(&[
         path_string(&target_dir),
         String::from("-g"),
-        test_dir.missing_config(),
+        path_string(&config),
         String::from("-o"),
         path_string(&torrent_path),
         String::from("-l"),
@@ -506,6 +609,7 @@ fn cli_handles_windows_long_paths_without_verbatim_prefix() {
     ]);
     assert!(info.status.success(), "{}", text(&info.stderr));
     let info_stdout = text(&info.stdout);
+    assert!(info_stdout.contains("Source: long-path"), "{info_stdout}");
     assert!(
         info_stdout.contains("Name: cli_release_root"),
         "{info_stdout}"

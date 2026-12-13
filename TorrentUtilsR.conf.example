@@ -1,0 +1,17 @@
+# Copy this file to TorrentUtilsR.conf next to the executable.
+# Write values without quotes and put comments on separate lines.
+
+wait_exit = true
+confirm_overwrite = false
+n_jobs = 4
+walk_mode = 0
+private = false
+# 22 means 4 MiB per piece.
+piece_size = 22
+source = ExampleSource
+
+# Each tracker gets its own tier, in file order.
+tracker = http://nyaa.tracker.wf:7777/announce
+tracker = udp://tracker.torrent.eu.org:451/announce
+tracker = udp://open.stealth.si:80/announce
+tracker = udp://tracker.opentrackr.org:1337/announce

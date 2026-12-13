@@ -8,7 +8,7 @@ A fast and reliable command-line utility for creating, reading, and verifying Bi
 - **Read torrent files** and display comprehensive information
 - **Verify torrents** against existing files with detailed reporting
 - **Terminal progress integration** via OSC 9;4 (Windows Terminal tab/taskbar, ConEmu, WezTerm, Ghostty)
-- **Configurable** with TOML configuration file support
+- **Configurable** with a plain-text `TorrentUtilsR.conf` file
 
 ## Installation
 
@@ -78,7 +78,7 @@ Positional Arguments:
   input             torrent/target path or both
 
 Options:
-  -g, --config      config file
+  -g, --config      config file (default TorrentUtilsR.conf beside the executable)
   -o, --output      output path or torrent name (only for create mode)
   -l, --piece-size  piece size (1 << n, 14..=27), overrides config [default: 24]
   -a, --announce    announce URLs, multiple allowed, overrides config ("" to
@@ -112,28 +112,30 @@ The `-w, --walk-mode` option controls how files are ordered when creating torren
 
 ## Configuration
 
-TorrentUtilsR supports configuration via a TOML file. By default, it looks for `config.toml` next to the executable (for `cargo run`, the relevant `target/<profile>` directory); use `-g/--config` to load a different file.
+Copy [TorrentUtilsR.conf.example](TorrentUtilsR.conf.example) to `TorrentUtilsR.conf` next to the executable. The default filename stays the same even if you rename the executable. For `cargo run`, the directory is usually `target/debug`. Use `-g path/to/custom.conf` or `--config path/to/custom.conf` to select a different file. A missing file or an empty one uses the built-in defaults.
 
 ### Example Configuration
 
-```toml
-# config.toml
+```ini
+# TorrentUtilsR.conf
 wait_exit = true
 confirm_overwrite = false
 n_jobs = 4
 walk_mode = 0
 private = false
-piece_size = 22 # 22 -> 4 MiB pieces
+# 22 means 4 MiB per piece.
+piece_size = 22
+source = ExampleSource
 
-source = "ExampleSource"
-
-tracker_list = [
-    "http://nyaa.tracker.wf:7777/announce",
-    "udp://tracker.torrent.eu.org:451/announce",
-    "udp://open.stealth.si:80/announce",
-    "udp://tracker.opentrackr.org:1337/announce",
-]
+tracker = http://nyaa.tracker.wf:7777/announce
+tracker = udp://tracker.torrent.eu.org:451/announce
+tracker = udp://open.stealth.si:80/announce
+tracker = udp://tracker.opentrackr.org:1337/announce
 ```
+
+Save the file as UTF-8 with or without a BOM. LF and CRLF are supported. Use one `key = value` per line. Blank lines and lines beginning with `#` or `;` after whitespace are ignored.
+
+Only the first `=` separates a key from its value. Surrounding whitespace is trimmed. Quotes, backslashes, `#`, `;` and additional `=` characters in strings are literal. Use `true` or `false` for booleans. Keys are case-sensitive. Unknown keys, invalid values and duplicate keys other than `tracker` cause an error.
 
 ### Configuration Options
 
@@ -143,8 +145,8 @@ tracker_list = [
 - **`walk_mode`**: Integer (0-7), default file walking mode for directories
 - **`private`**: Boolean, creates private torrents by default
 - **`piece_size`**: Integer, piece size exponent (14-27), piece length will be 2^piece_size bytes
-- **`tracker_list`**: Array of tracker URLs to include in created torrents
-- **`source`**: Optional string, torrent source written into the torrent info metadata
+- Each **`tracker`** line adds one nonempty URL in its own tier. The first URL is the primary announce URL. `-a` replaces the list and `-a ""` clears it.
+- **`source`** sets the torrent source. Leave it empty or omit it to skip the field. `-s` overrides the setting.
 
 ## Examples
 

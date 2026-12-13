@@ -26,7 +26,7 @@ impl TestDir {
     // Only the CLI compatibility tests need this path.
     #[allow(dead_code)]
     pub(crate) fn missing_config(&self) -> String {
-        self.0.join("missing-config.toml").display().to_string()
+        self.0.join("missing.conf").display().to_string()
     }
 }
 
