@@ -99,16 +99,22 @@ Options:
 
 #### Walk Modes
 
-The `-w, --walk-mode` option controls how files are ordered when creating torrents from directories:
+Use `-w` or `--walk-mode` to override `walk_mode` when creating a torrent from a directory. File order affects the info hash.
 
-- **0 (Default)**: Filesystem traversal order (unsorted depth-first walk)
-- **1 (Files-First Natural)**: Case-insensitive natural sort with direct files before subdirectories (qBittorrent v1 compatible)
-- **2 (Natural)**: Case-insensitive natural sort across path segments (files and subdirectories interleaved)
-- **3 (Case-Insensitive Lexicographical)**: Case-insensitive (lowercased) path-segment lexicographical order (Windows TorrentUtils / `tu.exe` compatible)
-- **4 (Lexicographical)**: Case-sensitive UTF-8 path-segment lexicographical order (matches libtorrent v2/Hybrid payload order)
-- **5 (File Size Desc)**: Sort files by size in descending order (largest first)
-- **6 (Files-First Extension Natural)**: Same directory files before subdirectories, grouped by lowercase file extension alphabetically, with natural sort inside each group
-- **7 (Files-First Extension Size Desc Natural)**: Same directory files before subdirectories, grouped by descending total size per file extension within each directory (lowercase extension tie-breaker), with natural sort inside each group
+| Mode | Rust `WalkMode` | File order |
+| --- | --- | --- |
+| 0 | `Default` | Unsorted depth-first filesystem traversal |
+| 1 | `Lexicographical` | Case-sensitive UTF-8 order by path segment (libtorrent v2/Hybrid payload order) |
+| 2 | `CaseInsensitiveLexicographical` | Case-insensitive lexicographical order by path segment (Windows TorrentUtils / `tu.exe`) |
+| 3 | `Natural` | Case-insensitive natural order with files and subdirectories interleaved |
+| 4 | `FilesFirstNatural` | Natural order with files before subdirectories (qBittorrent v1) |
+| 5 | `FilesFirstExtensionNatural` | Files first, grouped alphabetically by extension |
+| 6 | `FilesFirstExtensionSizeDescNatural` | Files first, grouped by extension in descending order of total group size |
+| 7 | `FileSizeDesc` | All files by size, largest first |
+
+Modes 5 and 6 group files within each directory, ignore extension case and sort filenames naturally within each group. Mode 6 breaks size ties alphabetically by extension.
+
+**Upgrading from v0.3.5** — Keep modes `0` and `1`. To preserve file order, change `2` to `3`, `3` to `4`, and `4` to `7`.
 
 ## Configuration
 
@@ -179,20 +185,20 @@ TorrentUtilsR "My Series/" \
   --source "ExampleSource" \
   --announce "http://private-tracker.example.com/announce"
 
-# Create torrent with qBittorrent-compatible file ordering
+# Create torrent with lexicographical file ordering
 TorrentUtilsR "My Directory/" \
   --walk-mode 1 \
-  --output "qbittorrent-compatible.torrent"
+  --output "sorted-torrent.torrent"
 
 # Create torrent with Windows TorrentUtils (tu.exe)-compatible file ordering
 TorrentUtilsR "My Directory/" \
-  --walk-mode 3 \
+  --walk-mode 2 \
   --output "tu-compatible.torrent"
 
-# Create torrent with lexicographical file ordering
+# Create torrent with qBittorrent-compatible file ordering
 TorrentUtilsR "My Directory/" \
   --walk-mode 4 \
-  --output "sorted-torrent.torrent"
+  --output "qbittorrent-compatible.torrent"
 ```
 
 ### Verification Example

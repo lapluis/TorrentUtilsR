@@ -14,20 +14,20 @@ pub enum WalkMode {
     /// Filesystem traversal order (unsorted `WalkDir` DFS).
     #[default]
     Default,
-    /// Case-insensitive natural sort with direct files before subdirectories (qBittorrent v1 compatible).
-    FilesFirstNatural,
-    /// Case-insensitive natural sort across path segments (files and subdirectories interleaved).
-    Natural,
-    /// Case-insensitive (lowercased) path-segment lexicographical order (Windows `tu.exe` compatible).
-    CaseInsensitiveLexicographical,
     /// Case-sensitive UTF-8 path-segment lexicographical order (libtorrent v2/Hybrid payload order).
     Lexicographical,
-    /// Descending file size order (largest first).
-    FileSizeDesc,
+    /// Case-insensitive (lowercased) path-segment lexicographical order (Windows `tu.exe` compatible).
+    CaseInsensitiveLexicographical,
+    /// Case-insensitive natural sort across path segments (files and subdirectories interleaved).
+    Natural,
+    /// Case-insensitive natural sort with direct files before subdirectories (qBittorrent v1 compatible).
+    FilesFirstNatural,
     /// Case-insensitive natural sort with direct files before subdirectories, grouped by lowercase extension.
     FilesFirstExtensionNatural,
     /// Case-insensitive natural sort with direct files before subdirectories, grouped by descending total size per extension within each directory.
     FilesFirstExtensionSizeDescNatural,
+    /// Descending file size order (largest first).
+    FileSizeDesc,
 }
 
 pub(crate) struct WalkedFiles {
@@ -236,16 +236,16 @@ fn file_name(path: &[String]) -> &str {
 
 fn compare_for_mode(a: &TrFile, b: &TrFile, walk_mode: WalkMode) -> cmp::Ordering {
     match walk_mode {
+        WalkMode::Lexicographical => a.path().cmp(b.path()),
+        WalkMode::CaseInsensitiveLexicographical => compare_paths_lowercase_lex(a.path(), b.path()),
+        WalkMode::Natural => compare_paths_natural(a.path(), b.path(), false, compare_ignore_case),
         WalkMode::FilesFirstNatural => {
             compare_paths_natural(a.path(), b.path(), true, compare_ignore_case)
         }
-        WalkMode::Natural => compare_paths_natural(a.path(), b.path(), false, compare_ignore_case),
-        WalkMode::CaseInsensitiveLexicographical => compare_paths_lowercase_lex(a.path(), b.path()),
-        WalkMode::Lexicographical => a.path().cmp(b.path()),
-        WalkMode::FileSizeDesc => b.length().cmp(&a.length()),
         WalkMode::FilesFirstExtensionNatural => {
             compare_paths_natural(a.path(), b.path(), true, compare_files_by_extension)
         }
+        WalkMode::FileSizeDesc => b.length().cmp(&a.length()),
         WalkMode::Default | WalkMode::FilesFirstExtensionSizeDescNatural => cmp::Ordering::Equal,
     }
 }
@@ -266,13 +266,13 @@ impl TryFrom<u8> for WalkMode {
     fn try_from(value: u8) -> TrResult<Self> {
         match value {
             0 => Ok(Self::Default),
-            1 => Ok(Self::FilesFirstNatural),
-            2 => Ok(Self::Natural),
-            3 => Ok(Self::CaseInsensitiveLexicographical),
-            4 => Ok(Self::Lexicographical),
-            5 => Ok(Self::FileSizeDesc),
-            6 => Ok(Self::FilesFirstExtensionNatural),
-            7 => Ok(Self::FilesFirstExtensionSizeDescNatural),
+            1 => Ok(Self::Lexicographical),
+            2 => Ok(Self::CaseInsensitiveLexicographical),
+            3 => Ok(Self::Natural),
+            4 => Ok(Self::FilesFirstNatural),
+            5 => Ok(Self::FilesFirstExtensionNatural),
+            6 => Ok(Self::FilesFirstExtensionSizeDescNatural),
+            7 => Ok(Self::FileSizeDesc),
             _ => Err(TrError::InvalidConfig(format!(
                 "invalid walk mode: {value}"
             ))),
@@ -453,23 +453,20 @@ mod tests {
 
     #[test]
     fn walk_mode_try_from_covers_all_variants() {
-        assert_eq!(WalkMode::try_from(0).unwrap(), WalkMode::Default);
-        assert_eq!(WalkMode::try_from(1).unwrap(), WalkMode::FilesFirstNatural);
-        assert_eq!(WalkMode::try_from(2).unwrap(), WalkMode::Natural);
-        assert_eq!(
-            WalkMode::try_from(3).unwrap(),
-            WalkMode::CaseInsensitiveLexicographical
-        );
-        assert_eq!(WalkMode::try_from(4).unwrap(), WalkMode::Lexicographical);
-        assert_eq!(WalkMode::try_from(5).unwrap(), WalkMode::FileSizeDesc);
-        assert_eq!(
-            WalkMode::try_from(6).unwrap(),
-            WalkMode::FilesFirstExtensionNatural
-        );
-        assert_eq!(
-            WalkMode::try_from(7).unwrap(),
-            WalkMode::FilesFirstExtensionSizeDescNatural
-        );
+        let modes = [
+            WalkMode::Default,
+            WalkMode::Lexicographical,
+            WalkMode::CaseInsensitiveLexicographical,
+            WalkMode::Natural,
+            WalkMode::FilesFirstNatural,
+            WalkMode::FilesFirstExtensionNatural,
+            WalkMode::FilesFirstExtensionSizeDescNatural,
+            WalkMode::FileSizeDesc,
+        ];
+        for (number, mode) in modes.into_iter().enumerate() {
+            assert_eq!(mode as usize, number);
+            assert_eq!(WalkMode::try_from(number as u8).unwrap(), mode);
+        }
         assert!(WalkMode::try_from(8).is_err());
     }
 }
